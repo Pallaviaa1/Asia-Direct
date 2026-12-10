@@ -267,6 +267,7 @@ admin_route.post("/deleteNewFreightQuoteInvoice/:quote_invoice_id", adminControl
 
 admin_route.post("/createQuoteInvoice", adminController.createQuoteInvoice);
 admin_route.get("/getFreightOrderList", adminController.getFreightOrderList);
+admin_route.get("/getFreightNumberList", adminController.getFreightNumberList);
 admin_route.post("/getCustomerQuotesReport", adminController.getCustomerQuotesReport);
 admin_route.post("/getCustomerInvoicesReport", adminController.getCustomerInvoicesReport);
 admin_route.post("/getCustomerBalancesOutstandingReport", adminController.getCustomerBalancesOutstandingReport);

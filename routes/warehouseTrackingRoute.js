@@ -186,6 +186,7 @@ router.post('/orders', optionalAuth, WarehouseTrackingController.getWarehouseOrd
 router.post('/orders/create', optionalAuth, handleDamageUpload, WarehouseTrackingController.createSupplierWarehouseOrder);
 router.post('/orders/add', optionalAuth, handleDamageUpload, WarehouseTrackingController.createSupplierWarehouseOrder);
 router.post('/supplier/order', optionalAuth, handleDamageUpload, WarehouseTrackingController.createSupplierWarehouseOrder);
+router.post('/deleteSupplierWarehouseOrder', optionalAuth, WarehouseTrackingController.deleteSupplierWarehouseOrder);
 
 // 1.1 Staff Warehouse Orders with Access Country Filtering (Tracking counterpart of adminController.GetWarehouseOrders)
 router.get('/staff/orders', optionalAuth, WarehouseTrackingController.getStaffWarehouseOrders);

@@ -3425,7 +3425,7 @@ class WarehouseTrackingController {
     static async getWarehouseOrdersList(req, res) {
         try {
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -3484,7 +3484,10 @@ class WarehouseTrackingController {
                 SELECT COUNT(*) as total_count FROM (
                     SELECT swo.id
                     FROM supplier_warehouse_orders swo
-                    LEFT JOIN tbl_orders o ON o.id = swo.order_id
+                    LEFT JOIN tbl_orders o ON (
+                        o.id = swo.order_id 
+                        OR (swo.order_id IS NULL AND swo.warehouse_order_id REGEXP '^[0-9]+$' AND o.id = CAST(swo.warehouse_order_id AS UNSIGNED))
+                    )
                     LEFT JOIN warehouse_tbl w ON w.id = swo.warehouse_id
                     LEFT JOIN countries c_orig ON c_orig.id = swo.collection_from
                     LEFT JOIN countries c ON c.id = swo.destination_country
@@ -3510,7 +3513,15 @@ class WarehouseTrackingController {
                 SELECT swo.id as supplier_warehouse_order_id,
                        swo.warehouse_order_id as local_wh_ref,
                        swo.order_id,
-                       COALESCE(o.order_number, CONCAT('OR000', swo.order_id), swo.warehouse_order_id) as order_number,
+                       COALESCE(
+                           o.order_number,
+                           CASE 
+                               WHEN swo.order_id IS NOT NULL AND swo.order_id > 0 THEN CONCAT('OR000', swo.order_id)
+                               WHEN swo.warehouse_order_id REGEXP '^[0-9]+$' THEN CONCAT('OR000', swo.warehouse_order_id)
+                               WHEN swo.warehouse_order_id LIKE 'OR%' THEN swo.warehouse_order_id
+                               ELSE swo.warehouse_order_id
+                           END
+                       ) as order_number,
                        swo.customer_name,
                        swo.customer_ref,
                        swo.supplier_id,
@@ -3530,7 +3541,10 @@ class WarehouseTrackingController {
                        COUNT(DISTINCT b.id) as generated_boxes_count,
                        CASE WHEN COUNT(DISTINCT b.id) > 0 THEN 'GENERATED' ELSE 'NOT_GENERATED' END as barcode_status
                 FROM supplier_warehouse_orders swo
-                LEFT JOIN tbl_orders o ON o.id = swo.order_id
+                LEFT JOIN tbl_orders o ON (
+                    o.id = swo.order_id 
+                    OR (swo.order_id IS NULL AND swo.warehouse_order_id REGEXP '^[0-9]+$' AND o.id = CAST(swo.warehouse_order_id AS UNSIGNED))
+                )
                 LEFT JOIN tbl_suppliers su ON su.id = swo.supplier_id
                 LEFT JOIN warehouse_tbl w ON w.id = swo.warehouse_id
                 LEFT JOIN countries c_orig ON c_orig.id = swo.collection_from
@@ -3554,13 +3568,31 @@ class WarehouseTrackingController {
                 con.query(dataSql, dataParams, (err, rows) => (err ? reject(err) : resolve(rows)));
             });
 
+            const formattedOrders = (orders || []).map(ord => {
+                let orderNum = ord.order_number;
+                if (orderNum) {
+                    orderNum = String(orderNum).trim();
+                    if (/^\d+$/.test(orderNum)) {
+                        orderNum = 'OR000' + orderNum;
+                    }
+                } else if (ord.order_id) {
+                    orderNum = 'OR000' + ord.order_id;
+                } else if (ord.local_wh_ref && /^\d+$/.test(String(ord.local_wh_ref).trim())) {
+                    orderNum = 'OR000' + String(ord.local_wh_ref).trim();
+                }
+                return {
+                    ...ord,
+                    order_number: orderNum || ord.order_number
+                };
+            });
+
             return res.status(200).json({
                 success: true,
                 total,
                 page,
                 limit,
                 total_pages: Math.ceil(total / limit),
-                orders
+                orders: formattedOrders
             });
 
         } catch (error) {
@@ -3583,7 +3615,7 @@ class WarehouseTrackingController {
         try {
             // 1. Resolve User & Identity
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -3994,23 +4026,28 @@ class WarehouseTrackingController {
                     ${freightModeExpr} AS Freight,
                     ${freightModeExpr} AS freight,
                     COALESCE(tbl_freight.product_desc, tbl_orders.goods_description) AS product_desc,
-                    COALESCE(
-                        NULLIF(tbl_freight.dimension, 0),
-                        NULLIF(CAST(tbl_orders.dimensions AS DECIMAL(10, 2)), 0),
-                        NULLIF(wp.wp_total_dimension, 0),
-                        0
+                    ROUND(
+                        COALESCE(
+                            NULLIF(tbl_freight.dimension, 0),
+                            NULLIF(CAST(tbl_orders.dimensions AS DECIMAL(10, 2)), 0),
+                            0
+                        ) + IFNULL(wp.wp_total_dimension, 0),
+                        4
                     ) AS total_dimension,
-                    COALESCE(
-                        NULLIF(tbl_freight.weight, 0),
-                        NULLIF(CAST(tbl_orders.weight AS DECIMAL(10, 2)), 0),
-                        NULLIF(wp.wp_total_weight, 0),
-                        0
+                    ROUND(
+                        COALESCE(
+                            NULLIF(tbl_freight.weight, 0),
+                            NULLIF(CAST(tbl_orders.weight AS DECIMAL(10, 2)), 0),
+                            0
+                        ) + IFNULL(wp.wp_total_weight, 0),
+                        2
                     ) AS total_weight,
-                    COALESCE(
-                        NULLIF(tbl_freight.no_of_packages, 0),
-                        NULLIF(CAST(tbl_orders.cartons AS UNSIGNED), 0),
-                        NULLIF(wp.wp_total_packages, 0),
-                        0
+                    (
+                        COALESCE(
+                            NULLIF(tbl_freight.no_of_packages, 0),
+                            NULLIF(CAST(tbl_orders.cartons AS UNSIGNED), 0),
+                            0
+                        ) + IFNULL(wp.wp_total_packages, 0)
                     ) AS total_packages,
                     c.name AS delivery_to_name,
                     co.name AS collection_from_name,
@@ -4202,16 +4239,71 @@ class WarehouseTrackingController {
     }
 
     /**
-     * Create / Add Supplier Warehouse Order (Mobile App & Portal)
-     * POST /api/warehouse/orders/create OR POST /api/warehouse/supplier/order
-     * Allows supplier to create a supplier warehouse order with full details.
-     * Optionally generates barcodes immediately if generate_barcodes: true.
+     * Generate unique sequential warehouse order reference: AWO-YYYYMMXXXX (e.g. AWO-2026110001)
+     * Automatically increments sequentially and resets to 0001 at the beginning of each new month.
+     * Guaranteed unique in supplier_warehouse_orders database table.
+     */
+    static async generateWarehouseOrderReference(date = new Date()) {
+        const yearStr = date.getFullYear();
+        const monthStr = String(date.getMonth() + 1).padStart(2, '0');
+        const prefix = `AWO-${yearStr}${monthStr}`; // e.g. AWO-202611
+
+        // Find the latest reference for this month prefix
+        const rows = await new Promise((resolve) => {
+            con.query(
+                `SELECT warehouse_order_id FROM supplier_warehouse_orders 
+                 WHERE warehouse_order_id LIKE ? 
+                 ORDER BY LENGTH(warehouse_order_id) DESC, warehouse_order_id DESC 
+                 LIMIT 1`,
+                [`${prefix}%`],
+                (err, res) => resolve(res || [])
+            );
+        });
+
+        let nextSeq = 1;
+        if (rows && rows.length > 0 && rows[0].warehouse_order_id) {
+            const rawRef = String(rows[0].warehouse_order_id).trim();
+            const match = rawRef.match(new RegExp(`^${prefix}(\\d+)$`, 'i'));
+            if (match && match[1]) {
+                nextSeq = parseInt(match[1], 10) + 1;
+            }
+        }
+
+        // Loop to ensure absolute uniqueness in DB
+        let candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+        let isUnique = false;
+        while (!isUnique) {
+            const exists = await new Promise((resolve) => {
+                con.query(
+                    'SELECT id FROM supplier_warehouse_orders WHERE warehouse_order_id = ? LIMIT 1',
+                    [candidate],
+                    (err, r) => resolve(r && r.length > 0)
+                );
+            });
+            if (!exists) {
+                isUnique = true;
+            } else {
+                nextSeq++;
+                candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+            }
+        }
+
+        return candidate;
+    }
+
+    /**
+     * Create / Add / Update Supplier Warehouse Order (Mobile App & Portal)
+     * POST /api/warehouse/orders/create OR POST /api/warehouse/orders/add OR POST /api/warehouse/supplier/order
+     * Automatically generates unique sequential Warehouse Reference: AWO-YYYYMMXXXX (e.g. AWO-2026110001).
+     * If an order id (id / supplier_warehouse_order_id / order_id) is provided, updates the existing order.
+     * Otherwise creates a new supplier warehouse order with full details.
+     * Optionally generates/regenerates barcodes if generate_barcodes: true.
      */
     static async createSupplierWarehouseOrder(req, res) {
         try {
             // 1. Resolve User & Supplier Identity
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -4221,10 +4313,50 @@ class WarehouseTrackingController {
                 } catch (e) {}
             }
 
+            const body = req.body || {};
+            const query = req.query || {};
+            const params = req.params || {};
+
             const isSupplier = (user && (user.role === 'supplier' || parseInt(user.user_type, 10) === 1));
             const supplierId = (isSupplier && user.id)
                 ? parseInt(user.id, 10)
-                : (parseInt(req.body.supplier_id, 10) || (user && user.id ? parseInt(user.id, 10) : 0));
+                : (parseInt(body.supplier_id, 10) || (user && user.id ? parseInt(user.id, 10) : 0));
+
+            // 2. Check if this is an Update request (if id / supplier_warehouse_order_id / order_id is present)
+            const rawId = body.id || body.supplier_warehouse_order_id || body.order_id || query.id || query.supplier_warehouse_order_id || params.id;
+            let existingOrder = null;
+            let isUpdate = false;
+
+            if (rawId !== undefined && rawId !== null && String(rawId).trim() !== '') {
+                const parsedId = parseInt(rawId, 10);
+                if (!isNaN(parsedId) && parsedId > 0) {
+                    const rows = await new Promise((resolve) => {
+                        con.query('SELECT * FROM supplier_warehouse_orders WHERE id = ? LIMIT 1', [parsedId], (err, r) => resolve(r || []));
+                    });
+                    if (rows && rows.length > 0) {
+                        existingOrder = rows[0];
+                    }
+                }
+
+                // Fallback check by warehouse_order_id reference string if not found by numeric id
+                if (!existingOrder) {
+                    const rows = await new Promise((resolve) => {
+                        con.query('SELECT * FROM supplier_warehouse_orders WHERE warehouse_order_id = ? LIMIT 1', [String(rawId).trim()], (err, r) => resolve(r || []));
+                    });
+                    if (rows && rows.length > 0) {
+                        existingOrder = rows[0];
+                    }
+                }
+
+                if (!existingOrder) {
+                    return res.status(404).json({
+                        success: false,
+                        message: `Supplier warehouse order with id '${rawId}' not found`
+                    });
+                }
+
+                isUpdate = true;
+            }
 
             const {
                 customer_name,
@@ -4266,10 +4398,29 @@ class WarehouseTrackingController {
                 warehouse_comment,
                 generate_barcodes,
                 auto_generate_barcodes
-            } = req.body;
+            } = body;
 
-            // Basic validation
-            const parsedTotalPackages = parseInt(total_packages || total_boxes, 10);
+            // Helper resolvers
+            const getBoolVal = (newVal, oldVal) => {
+                if (newVal !== undefined) return (newVal === true || newVal === 1 || newVal === '1' || newVal === 'true') ? 1 : 0;
+                return oldVal ? 1 : 0;
+            };
+
+            const getNumVal = (newVal, oldVal, isFloat = false) => {
+                if (newVal !== undefined && newVal !== null && newVal !== '') {
+                    return isFloat ? (parseFloat(newVal) || 0) : (parseInt(newVal, 10) || 0);
+                }
+                return oldVal !== undefined && oldVal !== null ? (isFloat ? (parseFloat(oldVal) || 0) : (parseInt(oldVal, 10) || 0)) : 0;
+            };
+
+            const getStrVal = (newVal, oldVal) => {
+                if (newVal !== undefined) return newVal ? String(newVal).trim() : null;
+                return oldVal ? String(oldVal).trim() : null;
+            };
+
+            // Package count validation (supports partial update if existing order present)
+            const rawTotalPackages = total_packages || total_boxes || (existingOrder ? existingOrder.total_packages : null);
+            const parsedTotalPackages = parseInt(rawTotalPackages, 10);
             if (isNaN(parsedTotalPackages) || parsedTotalPackages <= 0) {
                 return res.status(400).json({
                     success: false,
@@ -4277,25 +4428,31 @@ class WarehouseTrackingController {
                 });
             }
 
-            if (!goods_description || !String(goods_description).trim()) {
+            // Goods description validation (supports partial update if existing order present)
+            const finalGoodsDescription = (goods_description !== undefined && goods_description !== null)
+                ? String(goods_description).trim()
+                : (existingOrder ? (existingOrder.goods_description || '').trim() : '');
+
+            if (!finalGoodsDescription) {
                 return res.status(400).json({
                     success: false,
                     message: 'goods_description is required'
                 });
             }
 
-            // Fetch supplier profile if details not explicitly provided
-            let compName = (supplier_company || '').trim();
-            let contactPerson = (supplier_person || '').trim();
-            let contactPhone = (supplier_contact || '').trim();
-            let suppAddress = (supplier_address || '').trim();
+            // Resolve supplier profile details
+            const resolvedSupplierId = supplierId > 0 ? supplierId : (existingOrder ? (existingOrder.supplier_id || 0) : 0);
+            let compName = getStrVal(supplier_company, existingOrder ? existingOrder.supplier_company : '') || '';
+            let contactPerson = getStrVal(supplier_person, existingOrder ? existingOrder.supplier_person : '') || '';
+            let contactPhone = getStrVal(supplier_contact, existingOrder ? existingOrder.supplier_contact : '') || '';
+            let suppAddress = getStrVal(supplier_address, existingOrder ? existingOrder.supplier_address : '') || '';
             let suppCountry = null;
 
-            if (supplierId > 0) {
+            if (resolvedSupplierId > 0 && (!compName || !contactPerson || !contactPhone || !suppAddress)) {
                 const suppRows = await new Promise((resolve) => {
                     con.query(
                         'SELECT id, name, company_name, email, phone_no, address, country FROM tbl_suppliers WHERE id = ? LIMIT 1',
-                        [supplierId],
+                        [resolvedSupplierId],
                         (err, rows) => resolve(rows || [])
                     );
                 });
@@ -4309,119 +4466,282 @@ class WarehouseTrackingController {
                 }
             }
 
-            const resolvedWarehouseId = parseInt(warehouse_id || origin_warehouse_id, 10) || 1;
-            const resolvedDestCountry = parseInt(destination_country, 10) || 2;
-            const resolvedCollectionFrom = parseInt(collection_from, 10) || suppCountry || 44;
-            const resolvedWeight = parseFloat(total_weight || weight_kg) || 0;
-            const resolvedCbm = parseFloat(total_cbm || cbm) || 0;
+            // Resolve origin warehouse ID (prioritizing origin_warehouse_id if explicitly provided)
+            let rawWarehouseId = null;
+            if (origin_warehouse_id !== undefined && origin_warehouse_id !== null && String(origin_warehouse_id).trim() !== '') {
+                rawWarehouseId = origin_warehouse_id;
+            } else if (warehouse_id !== undefined && warehouse_id !== null && String(warehouse_id).trim() !== '') {
+                rawWarehouseId = warehouse_id;
+            }
 
-            const insertSql = `
-                INSERT INTO supplier_warehouse_orders (
-                    supplier_id,
-                    warehouse_id,
-                    courier_waybill_ref,
-                    dispatch_date,
-                    date_received,
-                    customer_name,
-                    customer_ref,
-                    destination_country,
-                    collection_from,
-                    box_marking,
-                    goods_description,
-                    package_type,
-                    hazardous,
-                    hazard_description,
-                    total_packages,
-                    total_cbm,
-                    total_weight,
-                    package_comment,
-                    damaged_goods,
-                    damaged_pkg_qty,
-                    damage_comment,
-                    supplier_company,
-                    supplier_person,
-                    supplier_contact,
-                    supplier_address,
-                    warehouse_collect,
-                    costs_to_collect,
-                    warehouse_storage,
-                    warehouse_cost,
-                    handling_required,
-                    handling_cost,
-                    warehouse_dispatch,
-                    cost_to_dispatch,
-                    warehouse_comment,
-                    added_by
-                ) VALUES (
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?
-                )
-            `;
+            const resolvedWarehouseId = (rawWarehouseId !== null)
+                ? (parseInt(rawWarehouseId, 10) || (existingOrder ? existingOrder.warehouse_id : 1))
+                : (existingOrder ? (existingOrder.warehouse_id || 1) : 1);
 
-            const insertParams = [
-                supplierId,
-                resolvedWarehouseId,
-                courier_waybill_ref || null,
-                dispatch_date || null,
-                date_received || null,
-                customer_name || 'Asia Direct Customer',
-                customer_ref || null,
-                resolvedDestCountry,
-                resolvedCollectionFrom,
-                box_marking || null,
-                goods_description.trim(),
-                package_type || 'Carton',
-                hazardous ? 1 : 0,
-                hazard_description || null,
-                parsedTotalPackages,
-                resolvedCbm,
-                resolvedWeight,
-                package_comment || null,
-                damaged_goods ? 1 : 0,
-                parseInt(damaged_pkg_qty, 10) || 0,
-                damage_comment || null,
-                compName || null,
-                contactPerson || null,
-                contactPhone || null,
-                suppAddress || null,
-                warehouse_collect ? 1 : 0,
-                parseFloat(costs_to_collect) || 0,
-                warehouse_storage ? 1 : 0,
-                parseFloat(warehouse_cost) || 0,
-                handling_required ? 1 : 0,
-                parseFloat(handling_cost) || 0,
-                warehouse_dispatch ? 1 : 0,
-                parseFloat(cost_to_dispatch) || 0,
-                warehouse_comment || null,
-                user ? user.id : 1
-            ];
+            const resolvedDestCountry = (destination_country !== undefined)
+                ? (parseInt(destination_country, 10) || (existingOrder ? existingOrder.destination_country : 2))
+                : (existingOrder ? (existingOrder.destination_country || 2) : 2);
 
-            const insertResult = await new Promise((resolve, reject) => {
-                con.query(insertSql, insertParams, (err, result) => (err ? reject(err) : resolve(result)));
-            });
+            const resolvedCollectionFrom = (collection_from !== undefined)
+                ? (parseInt(collection_from, 10) || (existingOrder ? existingOrder.collection_from : (suppCountry || 44)))
+                : (existingOrder ? (existingOrder.collection_from || 44) : (suppCountry || 44));
 
-            const swoId = insertResult.insertId;
+            const resolvedWeight = (total_weight !== undefined || weight_kg !== undefined)
+                ? (parseFloat(total_weight || weight_kg) || 0)
+                : (existingOrder ? (parseFloat(existingOrder.total_weight) || 0) : 0);
 
-            // Generate clean warehouse order reference
-            const year = new Date().getFullYear();
-            const generatedWhOrderId = req.body.warehouse_order_id && String(req.body.warehouse_order_id).trim()
-                ? String(req.body.warehouse_order_id).trim()
-                : `WH-${year}-${String(swoId).padStart(5, '0')}`;
+            const resolvedCbm = (total_cbm !== undefined || cbm !== undefined)
+                ? (parseFloat(total_cbm || cbm) || 0)
+                : (existingOrder ? (parseFloat(existingOrder.total_cbm) || 0) : 0);
 
-            await new Promise((resolve) => {
-                con.query(
-                    'UPDATE supplier_warehouse_orders SET warehouse_order_id = ? WHERE id = ?',
-                    [generatedWhOrderId, swoId],
-                    () => resolve()
-                );
-            });
+            const resolvedCourierWaybillRef = getStrVal(courier_waybill_ref, existingOrder ? existingOrder.courier_waybill_ref : null);
+            const resolvedDispatchDate = getStrVal(dispatch_date, existingOrder ? existingOrder.dispatch_date : null);
+            const resolvedDateReceived = getStrVal(date_received, existingOrder ? existingOrder.date_received : null);
+            const resolvedCustomerName = getStrVal(customer_name, existingOrder ? existingOrder.customer_name : 'Asia Direct Customer');
+            const resolvedCustomerRef = getStrVal(customer_ref, existingOrder ? existingOrder.customer_ref : null);
+            const resolvedBoxMarking = getStrVal(box_marking, existingOrder ? existingOrder.box_marking : null);
+            const resolvedPackageType = getStrVal(package_type, existingOrder ? existingOrder.package_type : 'Carton');
+            const resolvedHazardous = getBoolVal(hazardous, existingOrder ? existingOrder.hazardous : 0);
+            const resolvedHazardDescription = getStrVal(hazard_description, existingOrder ? existingOrder.hazard_description : null);
+            const resolvedPackageComment = getStrVal(package_comment, existingOrder ? existingOrder.package_comment : null);
+            const resolvedDamagedGoods = getBoolVal(damaged_goods, existingOrder ? existingOrder.damaged_goods : 0);
+            const resolvedDamagedPkgQty = getNumVal(damaged_pkg_qty, existingOrder ? existingOrder.damaged_pkg_qty : 0);
+            const resolvedDamageComment = getStrVal(damage_comment, existingOrder ? existingOrder.damage_comment : null);
+            const resolvedWarehouseCollect = getBoolVal(warehouse_collect, existingOrder ? existingOrder.warehouse_collect : 0);
+            const resolvedCostsToCollect = getNumVal(costs_to_collect, existingOrder ? existingOrder.costs_to_collect : 0, true);
+            const resolvedWarehouseStorage = getBoolVal(warehouse_storage, existingOrder ? existingOrder.warehouse_storage : 0);
+            const resolvedWarehouseCost = getNumVal(warehouse_cost, existingOrder ? existingOrder.warehouse_cost : 0, true);
+            const resolvedHandlingRequired = getBoolVal(handling_required, existingOrder ? existingOrder.handling_required : 0);
+            const resolvedHandlingCost = getNumVal(handling_cost, existingOrder ? existingOrder.handling_cost : 0, true);
+            const resolvedWarehouseDispatch = getBoolVal(warehouse_dispatch, existingOrder ? existingOrder.warehouse_dispatch : 0);
+            const resolvedCostToDispatch = getNumVal(cost_to_dispatch, existingOrder ? existingOrder.cost_to_dispatch : 0, true);
+            const resolvedWarehouseComment = getStrVal(warehouse_comment, existingOrder ? existingOrder.warehouse_comment : null);
 
-            // Save any uploaded files if present
+            let swoId = null;
+            let generatedWhOrderId = null;
+
+            if (isUpdate) {
+                // ==========================================
+                // UPDATE EXISTING SUPPLIER WAREHOUSE ORDER
+                // ==========================================
+                swoId = existingOrder.id;
+                if (body.warehouse_order_id && String(body.warehouse_order_id).trim() && !body.warehouse_order_id.startsWith('WH-')) {
+                    generatedWhOrderId = String(body.warehouse_order_id).trim();
+                } else if (existingOrder.warehouse_order_id && String(existingOrder.warehouse_order_id).trim() && !existingOrder.warehouse_order_id.startsWith('WH-')) {
+                    generatedWhOrderId = String(existingOrder.warehouse_order_id).trim();
+                } else {
+                    generatedWhOrderId = await WarehouseTrackingController.generateWarehouseOrderReference();
+                }
+
+                const updateSql = `
+                    UPDATE supplier_warehouse_orders SET
+                        supplier_id = ?,
+                        warehouse_id = ?,
+                        warehouse_order_id = ?,
+                        courier_waybill_ref = ?,
+                        dispatch_date = ?,
+                        date_received = ?,
+                        customer_name = ?,
+                        customer_ref = ?,
+                        destination_country = ?,
+                        collection_from = ?,
+                        box_marking = ?,
+                        goods_description = ?,
+                        package_type = ?,
+                        hazardous = ?,
+                        hazard_description = ?,
+                        total_packages = ?,
+                        total_cbm = ?,
+                        total_weight = ?,
+                        package_comment = ?,
+                        damaged_goods = ?,
+                        damaged_pkg_qty = ?,
+                        damage_comment = ?,
+                        supplier_company = ?,
+                        supplier_person = ?,
+                        supplier_contact = ?,
+                        supplier_address = ?,
+                        warehouse_collect = ?,
+                        costs_to_collect = ?,
+                        warehouse_storage = ?,
+                        warehouse_cost = ?,
+                        handling_required = ?,
+                        handling_cost = ?,
+                        warehouse_dispatch = ?,
+                        cost_to_dispatch = ?,
+                        warehouse_comment = ?
+                    WHERE id = ?
+                `;
+
+                const updateParams = [
+                    resolvedSupplierId,
+                    resolvedWarehouseId,
+                    generatedWhOrderId,
+                    resolvedCourierWaybillRef,
+                    resolvedDispatchDate,
+                    resolvedDateReceived,
+                    resolvedCustomerName,
+                    resolvedCustomerRef,
+                    resolvedDestCountry,
+                    resolvedCollectionFrom,
+                    resolvedBoxMarking,
+                    finalGoodsDescription,
+                    resolvedPackageType,
+                    resolvedHazardous,
+                    resolvedHazardDescription,
+                    parsedTotalPackages,
+                    resolvedCbm,
+                    resolvedWeight,
+                    resolvedPackageComment,
+                    resolvedDamagedGoods,
+                    resolvedDamagedPkgQty,
+                    resolvedDamageComment,
+                    compName || null,
+                    contactPerson || null,
+                    contactPhone || null,
+                    suppAddress || null,
+                    resolvedWarehouseCollect,
+                    resolvedCostsToCollect,
+                    resolvedWarehouseStorage,
+                    resolvedWarehouseCost,
+                    resolvedHandlingRequired,
+                    resolvedHandlingCost,
+                    resolvedWarehouseDispatch,
+                    resolvedCostToDispatch,
+                    resolvedWarehouseComment,
+                    swoId
+                ];
+
+                await new Promise((resolve, reject) => {
+                    con.query(updateSql, updateParams, (err, result) => (err ? reject(err) : resolve(result)));
+                });
+
+                // Synchronize origin_warehouse_id on existing package boxes for this order
+                await new Promise((resolve) => {
+                    con.query(
+                        'UPDATE warehouse_package_boxes SET origin_warehouse_id = ? WHERE supplier_warehouse_order_id = ?',
+                        [resolvedWarehouseId, swoId],
+                        () => resolve()
+                    );
+                });
+
+            } else {
+                // ==========================================
+                // INSERT NEW SUPPLIER WAREHOUSE ORDER
+                // ==========================================
+                // Generate unique sequential warehouse order reference: AWO-YYYYMMXXXX (e.g. AWO-2026110001)
+                if (body.warehouse_order_id && String(body.warehouse_order_id).trim() && !body.warehouse_order_id.startsWith('WH-')) {
+                    generatedWhOrderId = String(body.warehouse_order_id).trim();
+                } else {
+                    generatedWhOrderId = await WarehouseTrackingController.generateWarehouseOrderReference();
+                }
+
+                const insertSql = `
+                    INSERT INTO supplier_warehouse_orders (
+                        supplier_id,
+                        warehouse_id,
+                        warehouse_order_id,
+                        courier_waybill_ref,
+                        dispatch_date,
+                        date_received,
+                        customer_name,
+                        customer_ref,
+                        destination_country,
+                        collection_from,
+                        box_marking,
+                        goods_description,
+                        package_type,
+                        hazardous,
+                        hazard_description,
+                        total_packages,
+                        total_cbm,
+                        total_weight,
+                        package_comment,
+                        damaged_goods,
+                        damaged_pkg_qty,
+                        damage_comment,
+                        supplier_company,
+                        supplier_person,
+                        supplier_contact,
+                        supplier_address,
+                        warehouse_collect,
+                        costs_to_collect,
+                        warehouse_storage,
+                        warehouse_cost,
+                        handling_required,
+                        handling_cost,
+                        warehouse_dispatch,
+                        cost_to_dispatch,
+                        warehouse_comment,
+                        added_by
+                    ) VALUES (
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?,
+                        ?
+                    )
+                `;
+
+                const insertParams = [
+                    resolvedSupplierId,
+                    resolvedWarehouseId,
+                    generatedWhOrderId,
+                    resolvedCourierWaybillRef,
+                    resolvedDispatchDate,
+                    resolvedDateReceived,
+                    resolvedCustomerName,
+                    resolvedCustomerRef,
+                    resolvedDestCountry,
+                    resolvedCollectionFrom,
+                    resolvedBoxMarking,
+                    finalGoodsDescription,
+                    resolvedPackageType,
+                    resolvedHazardous,
+                    resolvedHazardDescription,
+                    parsedTotalPackages,
+                    resolvedCbm,
+                    resolvedWeight,
+                    resolvedPackageComment,
+                    resolvedDamagedGoods,
+                    resolvedDamagedPkgQty,
+                    resolvedDamageComment,
+                    compName || null,
+                    contactPerson || null,
+                    contactPhone || null,
+                    suppAddress || null,
+                    resolvedWarehouseCollect,
+                    resolvedCostsToCollect,
+                    resolvedWarehouseStorage,
+                    resolvedWarehouseCost,
+                    resolvedHandlingRequired,
+                    resolvedHandlingCost,
+                    resolvedWarehouseDispatch,
+                    resolvedCostToDispatch,
+                    resolvedWarehouseComment,
+                    user ? user.id : 1
+                ];
+
+                const insertResult = await new Promise((resolve, reject) => {
+                    con.query(insertSql, insertParams, (err, result) => (err ? reject(err) : resolve(result)));
+                });
+
+                swoId = insertResult.insertId;
+
+                // Ensure warehouse_order_id is firmly saved in database
+                await new Promise((resolve) => {
+                    con.query(
+                        'UPDATE supplier_warehouse_orders SET warehouse_order_id = ? WHERE id = ?',
+                        [generatedWhOrderId, swoId],
+                        () => resolve()
+                    );
+                });
+            }
+
+            // Save any newly uploaded files if present
             if (req.files && Array.isArray(req.files) && req.files.length > 0) {
                 const fileValues = req.files.map(f => {
                     let fType = 'document';
@@ -4438,73 +4758,140 @@ class WarehouseTrackingController {
                 });
             }
 
-            // Optional: Insert products if provided during order creation
+            // Products handling (Add / Update / Retrieve)
             let createdProducts = [];
-            if (req.body.products) {
+            if (body.products) {
                 let productsList = [];
-                if (Array.isArray(req.body.products)) {
-                    productsList = req.body.products;
-                } else if (typeof req.body.products === 'string') {
+                if (Array.isArray(body.products)) {
+                    productsList = body.products;
+                } else if (typeof body.products === 'string') {
                     try {
-                        const parsed = JSON.parse(req.body.products);
+                        const parsed = JSON.parse(body.products);
                         if (Array.isArray(parsed)) productsList = parsed;
                     } catch (e) {}
                 }
 
                 for (const p of productsList) {
                     try {
-                        const pDesc = (p.product_description || goods_description || '').trim();
+                        const pId = parseInt(p.id || p.product_id, 10);
+                        const pDesc = (p.product_description || finalGoodsDescription || '').trim();
                         const pPackages = parseInt(p.packages, 10) || parsedTotalPackages || 0;
                         const pWeight = parseFloat(p.weight) || (resolvedWeight > 0 ? parseFloat((resolvedWeight / (productsList.length || 1)).toFixed(2)) : 0);
-                        const pPkgType = p.package_type || package_type || 'Carton';
-                        const pHazard = p.hazardous ? '1' : (hazardous ? '1' : '0');
+                        const pPkgType = p.package_type || resolvedPackageType || 'Carton';
+                        const pHazard = p.hazardous ? '1' : (resolvedHazardous ? '1' : '0');
 
-                        await new Promise((resP) => {
-                            con.query(
-                                `INSERT INTO supplier_warehouse_products (
-                                    supplier_warehouse_id, product_description, hazardous, date_received,
-                                    package_type, packages, dimension, weight, warehouse_ref,
-                                    supplier, date_dispatched, supplier_address, waybill_ref,
-                                    supplier_email, supplier_contact, added_by
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                                [
-                                    swoId,
-                                    pDesc,
-                                    pHazard,
-                                    date_received || null,
-                                    pPkgType,
-                                    pPackages,
-                                    p.dimension || null,
-                                    pWeight,
-                                    generatedWhOrderId,
-                                    compName || null,
-                                    dispatch_date || null,
-                                    suppAddress || null,
-                                    courier_waybill_ref || null,
-                                    null,
-                                    contactPhone || null,
-                                    user ? user.id : 1
-                                ],
-                                (errP, resltP) => {
-                                    if (!errP && resltP) {
-                                        createdProducts.push({
-                                            id: resltP.insertId,
-                                            product_description: pDesc,
-                                            packages: pPackages,
-                                            weight: pWeight
-                                        });
+                        if (isUpdate && pId && !isNaN(pId) && pId > 0) {
+                            // Update existing product
+                            await new Promise((resP) => {
+                                con.query(
+                                    `UPDATE supplier_warehouse_products SET
+                                        product_description = ?,
+                                        hazardous = ?,
+                                        package_type = ?,
+                                        packages = ?,
+                                        dimension = ?,
+                                        weight = ?,
+                                        warehouse_ref = ?,
+                                        supplier = ?,
+                                        supplier_address = ?,
+                                        supplier_contact = ?,
+                                        waybill_ref = ?,
+                                        date_received = ?,
+                                        date_dispatched = ?
+                                    WHERE id = ? AND supplier_warehouse_id = ?`,
+                                    [
+                                        pDesc,
+                                        pHazard,
+                                        pPkgType,
+                                        pPackages,
+                                        p.dimension || null,
+                                        pWeight,
+                                        generatedWhOrderId,
+                                        compName || null,
+                                        suppAddress || null,
+                                        contactPhone || null,
+                                        resolvedCourierWaybillRef || null,
+                                        resolvedDateReceived || null,
+                                        resolvedDispatchDate || null,
+                                        pId,
+                                        swoId
+                                    ],
+                                    (errP) => {
+                                        if (!errP) {
+                                            createdProducts.push({
+                                                id: pId,
+                                                product_description: pDesc,
+                                                packages: pPackages,
+                                                weight: pWeight
+                                            });
+                                        }
+                                        resP();
                                     }
-                                    resP();
-                                }
-                            );
-                        });
+                                );
+                            });
+                        } else {
+                            // Insert new product
+                            await new Promise((resP) => {
+                                con.query(
+                                    `INSERT INTO supplier_warehouse_products (
+                                        supplier_warehouse_id, product_description, hazardous, date_received,
+                                        package_type, packages, dimension, weight, warehouse_ref,
+                                        supplier, date_dispatched, supplier_address, waybill_ref,
+                                        supplier_email, supplier_contact, added_by
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                                    [
+                                        swoId,
+                                        pDesc,
+                                        pHazard,
+                                        resolvedDateReceived || null,
+                                        pPkgType,
+                                        pPackages,
+                                        p.dimension || null,
+                                        pWeight,
+                                        generatedWhOrderId,
+                                        compName || null,
+                                        resolvedDispatchDate || null,
+                                        suppAddress || null,
+                                        resolvedCourierWaybillRef || null,
+                                        null,
+                                        contactPhone || null,
+                                        user ? user.id : 1
+                                    ],
+                                    (errP, resltP) => {
+                                        if (!errP && resltP) {
+                                            createdProducts.push({
+                                                id: resltP.insertId,
+                                                product_description: pDesc,
+                                                packages: pPackages,
+                                                weight: pWeight
+                                            });
+                                        }
+                                        resP();
+                                    }
+                                );
+                            });
+                        }
                     } catch (pErr) {
-                        logger.error('Error inserting product during order creation:', pErr);
+                        logger.error('Error handling product during order create/update:', pErr);
                     }
                 }
             }
 
-            // Optional: Auto-generate barcodes right away ONLY IF products are present
+            // If update and products were not supplied in request, load existing products
+            if (isUpdate && createdProducts.length === 0) {
+                const existingProds = await new Promise((resolve) => {
+                    con.query(
+                        'SELECT id, product_description, packages, weight, package_type, hazardous, dimension FROM supplier_warehouse_products WHERE supplier_warehouse_id = ?',
+                        [swoId],
+                        (err, rows) => resolve(rows || [])
+                    );
+                });
+                if (existingProds && existingProds.length > 0) {
+                    createdProducts = existingProds;
+                }
+            }
+
+            // Optional: Auto-generate / Regenerate barcodes
             let generatedBoxes = null;
             let barcodeNote = null;
             const shouldGenerateBarcodes = (generate_barcodes === true || generate_barcodes === 'true' || auto_generate_barcodes === true || auto_generate_barcodes === 'true');
@@ -4530,8 +4917,8 @@ class WarehouseTrackingController {
                         const boxInsertValues = [];
                         const responseBoxes = [];
 
-                        const combinedProdDesc = createdProducts.map(p => p.product_description).filter(Boolean).join('; ') || goods_description.trim();
-                        const isHaz = hazardous ? 'YES' : 'NO';
+                        const combinedProdDesc = createdProducts.map(p => p.product_description).filter(Boolean).join('; ') || finalGoodsDescription;
+                        const isHaz = resolvedHazardous ? 'YES' : 'NO';
 
                         for (let boxNum = 1; boxNum <= parsedTotalPackages; boxNum++) {
                             const barcode = BarcodeService.buildBarcodeString({
@@ -4556,7 +4943,7 @@ class WarehouseTrackingController {
                                 'GENERATED'
                             ]);
 
-                            const qrPayload = `TMS:N/A|REF:${generatedWhOrderId}|ORD:${generatedWhOrderId}|BOX:${boxNum}/${parsedTotalPackages}|ORG:${whPrefix}|DST:${resolvedDestCountry}|WT:${calcWeight || 0}KG|CBM:${calcCbm || 0}|PROD:${combinedProdDesc}|HAZ:${isHaz}|CUST:${customer_name || 'Asia Direct Customer'}|SUPP:${compName || 'N/A'}|WB:${courier_waybill_ref || 'N/A'}`;
+                            const qrPayload = `TMS:N/A|REF:${generatedWhOrderId}|ORD:${generatedWhOrderId}|BOX:${boxNum}/${parsedTotalPackages}|ORG:${whPrefix}|DST:${resolvedDestCountry}|WT:${calcWeight || 0}KG|CBM:${calcCbm || 0}|PROD:${combinedProdDesc}|HAZ:${isHaz}|CUST:${resolvedCustomerName}|SUPP:${compName || 'N/A'}|WB:${resolvedCourierWaybillRef || 'N/A'}`;
 
                             responseBoxes.push({
                                 box_number: boxNum,
@@ -4567,15 +4954,22 @@ class WarehouseTrackingController {
                                 badge_text: String(boxNum),
                                 order_number: generatedWhOrderId,
                                 warehouse_order_number: generatedWhOrderId,
-                                customer_name: customer_name || 'Asia Direct Customer',
-                                customer_ref: customer_ref || null,
+                                customer_name: resolvedCustomerName,
+                                customer_ref: resolvedCustomerRef,
                                 supplier_company: compName,
                                 product_description: combinedProdDesc,
-                                is_hazardous: hazardous ? true : false,
+                                is_hazardous: resolvedHazardous ? true : false,
                                 weight_kg: calcWeight !== null ? parseFloat(calcWeight) : null,
                                 cbm: calcCbm !== null ? parseFloat(calcCbm) : null,
                                 current_status: 'GENERATED',
                                 products: createdProducts
+                            });
+                        }
+
+                        // If updating and regenerating barcodes, remove old boxes first
+                        if (isUpdate) {
+                            await new Promise((resolve) => {
+                                con.query('DELETE FROM warehouse_package_boxes WHERE supplier_warehouse_order_id = ?', [swoId], () => resolve());
                             });
                         }
 
@@ -4601,29 +4995,57 @@ class WarehouseTrackingController {
 
                         generatedBoxes = responseBoxes;
                     } catch (genErr) {
-                        logger.error('Error auto-generating barcodes on order creation:', genErr);
+                        logger.error('Error auto-generating barcodes on order creation/update:', genErr);
                     }
+                }
+            } else if (isUpdate) {
+                // If barcodes were not requested to regenerate on update, load existing boxes if any
+                const existingBoxes = await new Promise((resolve) => {
+                    con.query(
+                        'SELECT * FROM warehouse_package_boxes WHERE supplier_warehouse_order_id = ? ORDER BY box_number ASC',
+                        [swoId],
+                        (err, rows) => resolve(rows || [])
+                    );
+                });
+
+                if (existingBoxes && existingBoxes.length > 0) {
+                    generatedBoxes = existingBoxes.map(b => ({
+                        box_number: b.box_number,
+                        total_boxes: b.total_boxes,
+                        barcode_string: b.barcode_string,
+                        barcode_image_url: `/api/warehouse/barcodes/image/${b.barcode_string}`,
+                        order_number: b.warehouse_order_number,
+                        warehouse_order_number: b.warehouse_order_number,
+                        weight_kg: b.weight_kg ? parseFloat(b.weight_kg) : null,
+                        cbm: b.cbm ? parseFloat(b.cbm) : null,
+                        current_status: b.current_status
+                    }));
                 }
             }
 
-            return res.status(201).json({
+            return res.status(isUpdate ? 200 : 201).json({
                 success: true,
-                message: 'Supplier warehouse order created successfully' + (generatedBoxes ? ' with barcodes generated' : (barcodeNote ? `. ${barcodeNote}` : '')),
+                message: isUpdate
+                    ? ('Supplier warehouse order updated successfully' + (generatedBoxes ? ' with barcodes generated' : (barcodeNote ? `. ${barcodeNote}` : '')))
+                    : ('Supplier warehouse order created successfully' + (generatedBoxes ? ' with barcodes generated' : (barcodeNote ? `. ${barcodeNote}` : ''))),
                 data: {
                     supplier_warehouse_order_id: swoId,
                     warehouse_order_id: generatedWhOrderId,
-                    customer_name: customer_name || 'Asia Direct Customer',
-                    customer_ref: customer_ref || null,
-                    supplier_id: supplierId,
+                    warehouse_reference: generatedWhOrderId,
+                    order_number: generatedWhOrderId,
+                    customer_name: resolvedCustomerName,
+                    customer_ref: resolvedCustomerRef,
+                    supplier_id: resolvedSupplierId,
                     supplier_company: compName,
-                    goods_description: goods_description.trim(),
-                    package_type: package_type || 'Carton',
+                    goods_description: finalGoodsDescription,
+                    package_type: resolvedPackageType,
                     total_packages: parsedTotalPackages,
                     total_weight: resolvedWeight,
                     total_cbm: resolvedCbm,
                     origin_warehouse_id: resolvedWarehouseId,
+                    warehouse_id: resolvedWarehouseId,
                     destination_country_id: resolvedDestCountry,
-                    barcode_status: generatedBoxes ? 'GENERATED' : 'NOT_GENERATED',
+                    barcode_status: (generatedBoxes && generatedBoxes.length > 0) ? 'GENERATED' : 'NOT_GENERATED',
                     barcode_message: barcodeNote || undefined,
                     boxes: generatedBoxes || [],
                     products: createdProducts || []
@@ -4631,10 +5053,187 @@ class WarehouseTrackingController {
             });
 
         } catch (error) {
-            logger.error('Error creating supplier warehouse order:', error);
+            logger.error('Error creating/updating supplier warehouse order:', error);
             return res.status(500).json({
                 success: false,
-                message: 'Failed to create supplier warehouse order',
+                message: 'Failed to process supplier warehouse order',
+                error: error.message
+            });
+        }
+    }
+
+    /**
+     * Delete Supplier Warehouse Order
+     * POST /api/warehouse/orders/delete
+     * POST /api/warehouse/supplier/order/delete
+     * POST /api/warehouse/deleteSupplierWarehouseOrder
+     * DELETE /api/warehouse/orders/:id
+     * DELETE /api/warehouse/supplier/orders/:id
+     */
+    static async deleteSupplierWarehouseOrder(req, res) {
+        try {
+            // 1. Resolve User Identity
+            let user = req.user || null;
+            if (!user && req.headers && req.headers['authorization']) {
+                try {
+                    const authHeader = req.headers['authorization'];
+                    const token = authHeader && authHeader.split(' ')[1];
+                    if (token) {
+                        user = jwt.verify(token, process.env.ACCESS_TOKEN_SECRET || 'secret-key-asia-direct');
+                    }
+                } catch (e) {}
+            }
+
+            const reqData = { ...req.query, ...req.body, ...req.params };
+            const rawId = reqData.id || reqData.supplier_warehouse_order_id || reqData.order_id || reqData.warehouse_order_id;
+
+            if (!rawId) {
+                return res.status(400).json({
+                    success: false,
+                    message: 'Valid supplier warehouse order ID or reference is required'
+                });
+            }
+
+            // 2. Lookup existing order in supplier_warehouse_orders
+            const parsedId = parseInt(rawId, 10);
+            let findSql = 'SELECT * FROM supplier_warehouse_orders WHERE ';
+            let findParams = [];
+
+            if (!isNaN(parsedId) && String(parsedId) === String(rawId).trim()) {
+                findSql += 'id = ? LIMIT 1';
+                findParams.push(parsedId);
+            } else {
+                findSql += 'warehouse_order_id = ? OR id = ? LIMIT 1';
+                findParams.push(String(rawId).trim(), parsedId || 0);
+            }
+
+            const orderRows = await new Promise((resolve, reject) => {
+                con.query(findSql, findParams, (err, rows) => (err ? reject(err) : resolve(rows || [])));
+            });
+
+            if (orderRows.length === 0) {
+                return res.status(404).json({
+                    success: false,
+                    message: `Supplier warehouse order '${rawId}' not found`
+                });
+            }
+
+            const order = orderRows[0];
+            const swoId = order.id;
+
+            // 3. Permission check: If supplier user, ensure they own this order
+            const isSupplier = (user && (user.role === 'supplier' || parseInt(user.user_type, 10) === 1));
+            if (isSupplier && user.id && order.supplier_id && parseInt(order.supplier_id, 10) !== parseInt(user.id, 10)) {
+                return res.status(403).json({
+                    success: false,
+                    message: 'Access denied: You can only delete your own warehouse orders'
+                });
+            }
+
+            // 4. Check if any package boxes have already been scanned / processed
+            const isForce = (reqData.force === true || reqData.force === 'true');
+            if (!isForce) {
+                const scannedBoxes = await new Promise((resolve) => {
+                    con.query(
+                        `SELECT id, current_status, barcode_string 
+                         FROM warehouse_package_boxes 
+                         WHERE (supplier_warehouse_order_id = ? OR (warehouse_order_number IS NOT NULL AND warehouse_order_number = ?))
+                           AND current_status != 'GENERATED' AND current_status IS NOT NULL 
+                         LIMIT 1`,
+                        [swoId, order.warehouse_order_id || ''],
+                        (err, rows) => resolve(rows || [])
+                    );
+                });
+
+                if (scannedBoxes.length > 0) {
+                    return res.status(400).json({
+                        success: false,
+                        message: `Cannot delete order: Package '${scannedBoxes[0].barcode_string}' has already been scanned/processed (${scannedBoxes[0].current_status})`
+                    });
+                }
+            }
+
+            // 5. Clean up uploaded files on disk
+            try {
+                const files = await new Promise((resolve) => {
+                    con.query('SELECT file_name FROM supplier_warehouse_files WHERE supplier_warehouse_id = ?', [swoId], (err, rows) => resolve(rows || []));
+                });
+                const damagePhotoDir = path.join(__dirname, '../public/damage_photos');
+                files.forEach(f => {
+                    if (f.file_name) {
+                        const p = path.join(damagePhotoDir, f.file_name);
+                        if (fs.existsSync(p)) {
+                            try { fs.unlinkSync(p); } catch (e) {}
+                        }
+                    }
+                });
+            } catch (fErr) {
+                logger.warn('Error cleaning up damage files for deleted warehouse order:', fErr.message);
+            }
+
+            // 6. Clean up product pictures on disk
+            try {
+                const prods = await new Promise((resolve) => {
+                    con.query('SELECT pictures FROM supplier_warehouse_products WHERE supplier_warehouse_id = ?', [swoId], (err, rows) => resolve(rows || []));
+                });
+                const prodDir = path.join(__dirname, '../public/product_pictures');
+                prods.forEach(p => {
+                    if (p.pictures) {
+                        try {
+                            const parsed = JSON.parse(p.pictures);
+                            if (Array.isArray(parsed)) {
+                                parsed.forEach(img => {
+                                    const imgPath = path.join(prodDir, img);
+                                    if (fs.existsSync(imgPath)) {
+                                        try { fs.unlinkSync(imgPath); } catch (e) {}
+                                    }
+                                });
+                            }
+                        } catch (e) {}
+                    }
+                });
+            } catch (pErr) {
+                logger.warn('Error cleaning up product pictures for deleted warehouse order:', pErr.message);
+            }
+
+            // 7. Delete child records from DB
+            await new Promise((resolve) => {
+                con.query(
+                    `DELETE FROM warehouse_package_boxes 
+                     WHERE supplier_warehouse_order_id = ? 
+                        OR (warehouse_order_number IS NOT NULL AND warehouse_order_number = ?)`,
+                    [swoId, order.warehouse_order_id || '__NONE__'],
+                    () => resolve()
+                );
+            });
+
+            await new Promise((resolve) => {
+                con.query('DELETE FROM supplier_warehouse_files WHERE supplier_warehouse_id = ?', [swoId], () => resolve());
+            });
+
+            await new Promise((resolve) => {
+                con.query('DELETE FROM supplier_warehouse_products WHERE supplier_warehouse_id = ?', [swoId], () => resolve());
+            });
+
+            // 8. Delete parent order record
+            await new Promise((resolve, reject) => {
+                con.query('DELETE FROM supplier_warehouse_orders WHERE id = ?', [swoId], (err, result) => (err ? reject(err) : resolve(result)));
+            });
+
+            logger.info(`Supplier warehouse order ${swoId} (${order.warehouse_order_id}) deleted successfully`);
+
+            return res.status(200).json({
+                success: true,
+                message: 'Supplier warehouse order deleted successfully',
+                deleted_id: swoId,
+                warehouse_order_id: order.warehouse_order_id
+            });
+
+        } catch (error) {
+            logger.error('Error deleting supplier warehouse order:', error);
+            return res.status(500).json({
+                success: false,
+                message: 'Failed to delete supplier warehouse order',
                 error: error.message
             });
         }
@@ -4768,7 +5367,7 @@ class WarehouseTrackingController {
     static async addSupplierWarehouseProduct(req, res) {
         try {
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -4986,7 +5585,7 @@ class WarehouseTrackingController {
     static async updateSupplierWarehouseProduct(req, res) {
         try {
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -5188,7 +5787,7 @@ class WarehouseTrackingController {
     static async getSupplierWarehouseProducts(req, res) {
         try {
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -5501,7 +6100,7 @@ class WarehouseTrackingController {
     static async getTmsShipmentsList(req, res) {
         try {
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];
@@ -6269,7 +6868,7 @@ class WarehouseTrackingController {
         try {
             // 1. Resolve User
             let user = req.user || null;
-            if (!user && req.headers['authorization']) {
+            if (!user && req.headers && req.headers['authorization']) {
                 try {
                     const authHeader = req.headers['authorization'];
                     const token = authHeader && authHeader.split(' ')[1];

@@ -116,4 +116,21 @@ supplier_route.post('/staffTaskList', supplierController.staffTaskList);
 supplier_route.post('/supplierTaskList', supplierController.supplierTaskList);
 supplier_route.post('/adminTaskList', supplierController.adminTaskList);
 
+// ==================================== Supplier Facility Access Management ====================================== //
+supplier_route.get('/getAllFacilitiesForAssignment', supplierController.getAllFacilitiesForAssignment);
+supplier_route.post('/getAllFacilitiesForAssignment', supplierController.getAllFacilitiesForAssignment);
+supplier_route.get('/getSupplierAssignedFacilities', supplierController.getSupplierAssignedFacilities);
+supplier_route.post('/getSupplierAssignedFacilities', supplierController.getSupplierAssignedFacilities);
+supplier_route.post('/assignSupplierFacilities', supplierController.assignSupplierFacilities);
+
+// ==================================== Supplier Companies Management (Entities) =================================== //
+supplier_route.get('/getSupplierCompanyList', supplierController.getSupplierCompanyList);
+supplier_route.post('/addSupplierCompany', supplierController.addSupplierCompany);
+supplier_route.post('/getSupplierCompanies', supplierController.getSupplierCompanies);
+supplier_route.post('/getSupplierCompanyById', supplierController.getSupplierCompanyById);
+supplier_route.post('/updateSupplierCompany', supplierController.updateSupplierCompany);
+supplier_route.post('/deleteSupplierCompany', supplierController.deleteSupplierCompany);
+supplier_route.post('/toggleSupplierCompanyStatus', supplierController.toggleSupplierCompanyStatus);
+
+
 module.exports = supplier_route;

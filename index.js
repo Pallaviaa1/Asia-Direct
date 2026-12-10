@@ -1,4 +1,9 @@
 require('dotenv').config();
+// Node 25+ removed buffer.SlowBuffer, which older transitive deps (e.g. buffer-equal-constant-time via jwa/jsonwebtoken) still access at load time.
+const bufferModule = require('buffer');
+if (!bufferModule.SlowBuffer) {
+  bufferModule.SlowBuffer = bufferModule.Buffer;
+}
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
@@ -249,6 +254,20 @@ if (aiChatRoute) {
   console.log('Workspace AI routes enabled');
 } else {
   console.warn('Workspace AI routes disabled — check ./ai folder and npm packages');
+}
+
+// Claude AI + Pricing Comparison (separate copy — does not affect ./ai)
+try {
+  const claudeAi = require('./claude_ai');
+  app.use('/api', claudeAi.router);
+  if (claudeAi.demoHtmlPath) {
+    app.get('/claude-ai.html', (req, res) => {
+      res.sendFile(claudeAi.demoHtmlPath);
+    });
+  }
+  console.log('Claude AI pricing routes enabled (/api/claude-ai/*, /claude-ai.html)');
+} catch (err) {
+  console.error('Claude AI failed to load (server will run without Claude AI):', err.message);
 }
 
 app.use((err, req, res, next) => {

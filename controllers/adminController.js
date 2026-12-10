@@ -1194,11 +1194,22 @@ const GetFreightAdmin = async (req, res) => {
                 WHERE is_deleted = 0
                 GROUP BY freight_id
             ) fqe_latest ON fqe_latest.freight_id = tbl_freight.id
-            LEFT JOIN freight_quote_estimate fqe ON fqe.id = COALESCE(fqe_latest.max_id, tbl_freight.freight_quote_estimate_id)
+            LEFT JOIN (
+                SELECT freight_id, MAX(id) AS max_id
+                FROM freight_quote_estimate
+                WHERE is_approved = 1 AND is_deleted = 0
+                GROUP BY freight_id
+            ) fqe_approved ON fqe_approved.freight_id = tbl_freight.id
+            LEFT JOIN freight_quote_estimate fqe_confirmed
+                ON fqe_confirmed.id = NULLIF(tbl_freight.freight_quote_estimate_id, 0)
+               AND fqe_confirmed.is_deleted = 0
+            LEFT JOIN freight_quote_estimate fqe
+                ON fqe.id = COALESCE(fqe_confirmed.id, fqe_approved.max_id, fqe_latest.max_id)
+               AND fqe.is_deleted = 0
             LEFT JOIN freight_quote_status_history fqsh ON fqsh.id = (
                 SELECT MAX(h.id)
                 FROM freight_quote_status_history h
-                WHERE h.freight_quote_estimate_id = COALESCE(fqe.id, tbl_freight.freight_quote_estimate_id)
+                WHERE h.freight_quote_estimate_id = fqe.id
             )
 
             LEFT JOIN (
@@ -3010,10 +3021,10 @@ const GetFreightAdminById = async (req, res) => {
 
         /* ==================== STEP 2: BASE CONDITION ==================== */
         let condition = `
-            WHERE tbl_freight.is_deleted = ?
-            AND tbl_freight.added_by = ?
+        WHERE tbl_freight.is_deleted = ?
+        AND tbl_freight.added_by IN (?, ?)
         `;
-        let params = [0, 1];
+        let params = [0, 1, 2];
 
         /* ==================== STEP 3: COUNTRY MATCH CONDITION ==================== */
         if (userCountry) {
@@ -4414,6 +4425,8 @@ const GetFreightCustomer = async (req, res) => {
                 tbl_freight.post_of_discharge,
                 tbl_freight.auto_calculate,
                 tbl_freight.added_by,
+                tbl_freight.incoterm,
+                tbl_freight.volumetric_weight,
                 tbl_freight.status,
                 tbl_freight.add_attachments,
                 tbl_freight.add_attachment_file,
@@ -4432,6 +4445,9 @@ const GetFreightCustomer = async (req, res) => {
                 client_user.address_2,
                 client_user.cellphone,
                 client_user.telephone,
+                client_user.code as export_code,
+                client_user.tax_ref as vat_number,
+                client_user.importers_ref as importer_code,
 
                 c.name AS collection_from_country,
                 co.name AS delivery_to_country
@@ -8756,16 +8772,51 @@ Regards,<br><strong>AsiaDirect</strong>
                 }
 
                 const getUsersSql = `
-        SELECT DISTINCT tbl_orders.client_id as user_id
-        FROM freight_assig_to_batch
-        INNER JOIN tbl_orders ON tbl_orders.id = freight_assig_to_batch.order_id
-        WHERE batch_id = ?
-    `;
+                    SELECT DISTINCT
+                        COALESCE(u.id, u_fr.id, u_fr_user.id, 0) AS user_id,
+                        COALESCE(NULLIF(TRIM(u.email), ''), NULLIF(TRIM(u_fr.email), ''), NULLIF(TRIM(u_fr_user.email), ''), NULLIF(TRIM(tf.client_email), '')) AS email,
+                        COALESCE(NULLIF(TRIM(u.full_name), ''), NULLIF(TRIM(u_fr.full_name), ''), NULLIF(TRIM(u_fr_user.full_name), ''), NULLIF(TRIM(o.client_name), ''), NULLIF(TRIM(tf.client_name), ''), 'Valued Client') AS full_name
+                    FROM (
+                        SELECT batch_id, order_id, freight_id FROM freight_assig_to_batch WHERE batch_id = ?
+                        UNION
+                        SELECT batch_id, order_id, freight_id FROM warehouse_assign_order WHERE batch_id = ? AND batch_id != 0
+                    ) b_orders
+                    LEFT JOIN tbl_orders o ON (o.id = b_orders.order_id OR (b_orders.freight_id IS NOT NULL AND b_orders.freight_id != 0 AND o.freight_id = b_orders.freight_id))
+                    LEFT JOIN tbl_freight tf ON (tf.id = b_orders.freight_id OR (o.freight_id IS NOT NULL AND o.freight_id != 0 AND tf.id = o.freight_id))
+                    LEFT JOIN tbl_users u ON (u.id = o.client_id AND o.client_id > 0)
+                    LEFT JOIN tbl_users u_fr ON (u_fr.id = tf.client_id AND tf.client_id > 0)
+                    LEFT JOIN tbl_users u_fr_user ON (u_fr_user.id = tf.user_id AND tf.user_id > 0)
+                    WHERE COALESCE(NULLIF(TRIM(u.email), ''), NULLIF(TRIM(u_fr.email), ''), NULLIF(TRIM(u_fr_user.email), ''), NULLIF(TRIM(tf.client_email), '')) IS NOT NULL
+                `;
 
-                con.query(getUsersSql, [batch_id], (err, results) => {
-                    if (err) throw err;
+                con.query(getUsersSql, [batch_id, batch_id], (err, results) => {
+                    if (err) {
+                        console.error('Error fetching batch clients:', err);
+                        return res.status(500).send({
+                            success: false,
+                            message: "Database error while fetching batch clients"
+                        });
+                    }
 
-                    if (results.length === 0) {
+                    if (!results || results.length === 0) {
+                        return res.status(400).send({
+                            success: false,
+                            message: "No users found in the selected batch"
+                        });
+                    }
+
+                    // Deduplicate by email so each client receives only one email per notification
+                    const seenEmails = new Set();
+                    const uniqueClients = [];
+                    for (const row of results) {
+                        const emailKey = (row.email || '').toLowerCase().trim();
+                        if (emailKey && !seenEmails.has(emailKey)) {
+                            seenEmails.add(emailKey);
+                            uniqueClients.push(row);
+                        }
+                    }
+
+                    if (uniqueClients.length === 0) {
                         return res.status(400).send({
                             success: false,
                             message: "No users found in the selected batch"
@@ -8773,25 +8824,38 @@ Regards,<br><strong>AsiaDirect</strong>
                     }
 
                     const InsertQuery = `INSERT INTO tbl_notifications (title, description, send_to, document) VALUES (?, ?, ?, ?)`;
-                    con.query(InsertQuery, [title, description, 7, documentPath], (err, data) => {
-                        if (err) throw err;
+                    con.query(InsertQuery, [title, description, 6, documentPath], (err, data) => {
+                        if (err) {
+                            console.error('Error inserting notification:', err);
+                            return res.status(500).send({
+                                success: false,
+                                message: "Failed to record notification"
+                            });
+                        }
 
-                        if (data.affectedRows > 0) {
-                            results.forEach((user) => {
-                                const userId = user.user_id;
-                                const insertNotificationSql = 'INSERT INTO notification_details (user_id, notification_id) VALUES (?, ?)';
-                                con.query(insertNotificationSql, [userId, data.insertId], (err) => {
-                                    if (err) console.error(err);
-                                });
+                        if (data && data.affectedRows > 0) {
+                            const notificationId = data.insertId;
+                            const attachments = req.files && req.files.length > 0
+                                ? req.files.map(file => ({
+                                    filename: file.originalname,
+                                    path: path.resolve(`public/documents/${file.filename}`)
+                                }))
+                                : [];
 
-                                // 📨 Send Email
-                                const getUserEmailSql = 'SELECT email, full_name FROM tbl_users WHERE id = ?';
-                                con.query(getUserEmailSql, [userId], (err, userData) => {
-                                    if (!err && userData.length > 0) {
-                                        const Email = userData[0].email;
-                                        const fullName = userData[0].full_name;
-                                        const mailSubject = title;
-                                        const content = `<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#f4f4f4" style="font-family: Arial, sans-serif;">
+                            uniqueClients.forEach((client) => {
+                                const userId = client.user_id;
+                                if (userId && userId > 0) {
+                                    const insertNotificationSql = 'INSERT INTO notification_details (user_id, notification_id) VALUES (?, ?)';
+                                    con.query(insertNotificationSql, [userId, notificationId], (err) => {
+                                        if (err) console.error('Error inserting notification_details:', err);
+                                    });
+                                }
+
+                                const Email = client.email;
+                                const fullName = client.full_name;
+                                if (Email && Email.includes('@')) {
+                                    const mailSubject = title;
+                                    const content = `<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#f4f4f4" style="font-family: Arial, sans-serif;">
   <tr>
     <td align="center">
       <table width="600" cellpadding="0" cellspacing="0" style="background: #ffffff; border-radius: 8px; margin: 40px auto; box-shadow: 0 4px 10px rgba(0, 0, 0, 0.05);">
@@ -8806,17 +8870,9 @@ Regards,<br><strong>AsiaDirect</strong>
     </td>
   </tr>
 </table>
-
-                            `;
-                                        const attachments = req.files && req.files.length > 0
-                                            ? req.files.map(file => ({
-                                                filename: file.originalname,
-                                                path: path.resolve(`public/documents/${file.filename}`)
-                                            }))
-                                            : [];
-                                        sendMail(Email, mailSubject, content, attachments);
-                                    }
-                                });
+`;
+                                    sendMail(Email, mailSubject, content, attachments);
+                                }
                             });
 
                             return res.status(200).send({
@@ -13126,78 +13182,68 @@ const GetWarehouseOrders = async (req, res) => {
                 ) AS product_desc,
 
 
-                COALESCE(
-
-                    NULLIF(
-                        tbl_freight.dimension,
-                        0
-                    ),
-
-                    NULLIF(
-                        CAST(
-                            tbl_orders.dimensions
-                            AS DECIMAL(10, 2)
+                ROUND(
+                    COALESCE(
+                        NULLIF(
+                            tbl_freight.dimension,
+                            0
+                        ),
+                        NULLIF(
+                            CAST(
+                                tbl_orders.dimensions
+                                AS DECIMAL(10, 2)
+                            ),
+                            0
                         ),
                         0
-                    ),
-
-                    NULLIF(
+                    ) + IFNULL(
                         wp.wp_total_dimension,
                         0
                     ),
-
-                    0
-
+                    4
                 ) AS total_dimension,
 
 
-                COALESCE(
-
-                    NULLIF(
-                        tbl_freight.weight,
-                        0
-                    ),
-
-                    NULLIF(
-                        CAST(
-                            tbl_orders.weight
-                            AS DECIMAL(10, 2)
+                ROUND(
+                    COALESCE(
+                        NULLIF(
+                            tbl_freight.weight,
+                            0
+                        ),
+                        NULLIF(
+                            CAST(
+                                tbl_orders.weight
+                                AS DECIMAL(10, 2)
+                            ),
+                            0
                         ),
                         0
-                    ),
-
-                    NULLIF(
+                    ) + IFNULL(
                         wp.wp_total_weight,
                         0
                     ),
-
-                    0
-
+                    2
                 ) AS total_weight,
 
 
-                COALESCE(
-
-                    NULLIF(
-                        tbl_freight.no_of_packages,
-                        0
-                    ),
-
-                    NULLIF(
-                        CAST(
-                            tbl_orders.cartons
-                            AS UNSIGNED
+                (
+                    COALESCE(
+                        NULLIF(
+                            tbl_freight.no_of_packages,
+                            0
+                        ),
+                        NULLIF(
+                            CAST(
+                                tbl_orders.cartons
+                                AS UNSIGNED
+                            ),
+                            0
                         ),
                         0
-                    ),
-
-                    NULLIF(
+                    ) + IFNULL(
                         wp.wp_total_packages,
                         0
-                    ),
-
-                    0
-
+                    )
                 ) AS total_packages,
 
 
@@ -23575,8 +23621,22 @@ const getFreightQuoteEstimateBySupplier = async (req, res) => {
 
         if (freight_quote_estimate_id) {
 
-            whereCondition = "fqe.id = ?";
+            whereCondition = `
+            fqe.id = ?
+            AND fqe.quote_type = 'SUPPLIER'
+            `;
+
             queryParams = [freight_quote_estimate_id];
+
+            if (supplier_id) {
+                whereCondition += ` AND fqe.supplier_id = ?`;
+                queryParams.push(supplier_id);
+            }
+
+            if (freight_id) {
+                whereCondition += ` AND fqe.freight_id = ?`;
+                queryParams.push(freight_id);
+            }
 
         } else {
 
@@ -23994,19 +24054,30 @@ const approveRejectFreightQuote = async (req, res) => {
             is_approved
         } = req.body;
 
-        if (!freight_quote_estimate_id) {
+        const quoteId = parseInt(freight_quote_estimate_id, 10);
+        const approvalStatus = Number(is_approved);
+
+        if (!quoteId || isNaN(quoteId) || quoteId <= 0) {
             return res.status(400).json({
                 success: false,
-                message: "freight_quote_estimate_id is required"
+                message: "Valid freight_quote_estimate_id is required"
             });
         }
 
-        if (![1, 2].includes(Number(is_approved))) {
+        if (![1, 2].includes(approvalStatus)) {
             return res.status(400).json({
                 success: false,
                 message: "is_approved must be 1 (Approved) or 2 (Rejected)"
             });
         }
+
+        // Helper for transaction queries
+        const txQuery = (sql, params = []) => new Promise((resolve, reject) => {
+            connection.query(sql, params, (err, result) => {
+                if (err) return reject(err);
+                resolve(result);
+            });
+        });
 
         // GET CONNECTION
 
@@ -24026,105 +24097,148 @@ const approveRejectFreightQuote = async (req, res) => {
             });
         });
 
-        // CHECK QUOTE
+        // CHECK QUOTE (must not be soft-deleted)
 
-        const quoteResult = await new Promise((resolve, reject) => {
-
-            connection.query(
-                `
-                SELECT
-                    id,
-                    freight_id,
-                    supplier_id,
-                    reference_no,
-                    is_approved
-                FROM freight_quote_estimate
-                WHERE id = ?
-                LIMIT 1
-                `,
-                [freight_quote_estimate_id],
-                (err, result) => {
-
-                    if (err) return reject(err);
-
-                    resolve(result);
-
-                }
-            );
-
-        });
+        const quoteResult = await txQuery(
+            `
+            SELECT
+                id,
+                freight_id,
+                supplier_id,
+                reference_no,
+                is_approved
+            FROM freight_quote_estimate
+            WHERE id = ?
+              AND is_deleted = 0
+            LIMIT 1
+            `,
+            [quoteId]
+        );
 
         if (!quoteResult.length) {
-
-            await new Promise(resolve => {
-                connection.rollback(() => resolve());
-            });
-
+            await new Promise(resolve => connection.rollback(() => resolve()));
             return res.status(404).json({
                 success: false,
                 message: "Freight Quote Estimate not found"
             });
-
         }
 
         const quote = quoteResult[0];
 
+        if (Number(quote.is_approved) === approvalStatus) {
+            await new Promise(resolve => connection.rollback(() => resolve()));
+            return res.status(400).json({
+                success: false,
+                message: approvalStatus === 1
+                    ? "Freight Quote is already approved"
+                    : "Freight Quote is already rejected"
+            });
+        }
+
+        if (!quote.freight_id) {
+            await new Promise(resolve => connection.rollback(() => resolve()));
+            return res.status(400).json({
+                success: false,
+                message: "Associated freight_id is missing on this quote"
+            });
+        }
+
+        const freightRows = await txQuery(
+            `SELECT id FROM tbl_freight WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+            [quote.freight_id]
+        );
+
+        if (!freightRows.length) {
+            await new Promise(resolve => connection.rollback(() => resolve()));
+            return res.status(404).json({
+                success: false,
+                message: "Associated freight not found"
+            });
+        }
+
+        if (approvalStatus === 1) {
+            // Prevent approving multiple quotes for the same freight
+            const alreadyApproved = await txQuery(
+                `
+                SELECT id, reference_no
+                FROM freight_quote_estimate
+                WHERE freight_id = ?
+                  AND id <> ?
+                  AND is_approved = 1
+                  AND is_deleted = 0
+                LIMIT 1
+                `,
+                [quote.freight_id, quoteId]
+            );
+
+            if (alreadyApproved.length > 0) {
+                await new Promise(resolve => connection.rollback(() => resolve()));
+                return res.status(400).json({
+                    success: false,
+                    message: "Another quote is already approved for this freight"
+                });
+            }
+        }
+
         // UPDATE QUOTE APPROVAL STATUS
 
-        await new Promise((resolve, reject) => {
+        await txQuery(
+            `
+            UPDATE freight_quote_estimate
+            SET is_approved = ?
+            WHERE id = ? AND is_deleted = 0
+            `,
+            [approvalStatus, quoteId]
+        );
 
-            connection.query(
+        if (approvalStatus === 1) {
+            // Auto-reject other pending quotes for the same freight
+            await txQuery(
                 `
                 UPDATE freight_quote_estimate
-                SET is_approved = ?
+                SET is_approved = 2
+                WHERE freight_id = ?
+                  AND id <> ?
+                  AND is_approved = 0
+                  AND is_deleted = 0
+                `,
+                [quote.freight_id, quoteId]
+            );
+
+            // UPDATE FREIGHT (preserve confirmed_supplier_id if quote.supplier_id is NULL)
+            await txQuery(
+                `
+                UPDATE tbl_freight
+                SET
+                    status = ?,
+                    freight_quote_estimate_id = ?,
+                    confirmed_supplier_id = COALESCE(?, confirmed_supplier_id),
+                    isConfirmed = 1,
+                    quote_estimate_date = NOW()
                 WHERE id = ?
                 `,
                 [
-                    is_approved,
-                    freight_quote_estimate_id
-                ],
-                (err) => {
-
-                    if (err) return reject(err);
-
-                    resolve();
-
-                }
+                    4,
+                    quoteId,
+                    quote.supplier_id || null,
+                    quote.freight_id
+                ]
             );
-        });
-
-        // IF APPROVED THEN UPDATE FREIGHT
-
-        if (Number(is_approved) === 1) {
-
-            await new Promise((resolve, reject) => {
-
-                connection.query(
-                    `
-                    UPDATE tbl_freight
-                    SET
-                        status = ?,
-                        freight_quote_estimate_id = ?,
-                        confirmed_supplier_id = ?,
-                        isConfirmed = 1,
-                        quote_estimate_date = NOW()
-                    WHERE id = ?
-                    `,
-                    [
-                        4,
-                        freight_quote_estimate_id,
-                        quote.supplier_id,
-                        quote.freight_id
-                    ],
-                    (err) => {
-
-                        if (err) return reject(err);
-
-                        resolve();
-
-                    }
-                );
-            });
+        } else if (approvalStatus === 2) {
+            // If this quote was previously confirmed on tbl_freight, clear confirmation
+            await txQuery(
+                `
+                UPDATE tbl_freight
+                SET
+                    freight_quote_estimate_id = NULL,
+                    confirmed_supplier_id = NULL,
+                    isConfirmed = 0,
+                    quote_estimate_date = NULL
+                WHERE id = ?
+                  AND freight_quote_estimate_id = ?
+                `,
+                [quote.freight_id, quoteId]
+            );
         }
 
         // COMMIT
@@ -24138,15 +24252,14 @@ const approveRejectFreightQuote = async (req, res) => {
         return res.status(200).json({
             success: true,
             message:
-                Number(is_approved) === 1
+                approvalStatus === 1
                     ? "Freight Quote Approved Successfully"
                     : "Freight Quote Rejected Successfully",
-
             data: {
-                freight_quote_estimate_id,
+                freight_quote_estimate_id: quoteId,
                 freight_id: quote.freight_id,
                 reference_no: quote.reference_no,
-                is_approved
+                is_approved: approvalStatus
             }
         });
 
@@ -26106,10 +26219,15 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
             });
         }
 
-        if (!order_id) {
+        const parsedOrderId = parseInt(order_id, 10);
+        const hasOrderId = !isNaN(parsedOrderId) && parsedOrderId > 0;
+        const parsedFreightId = parseInt(freight_id, 10);
+        const hasFreightId = !isNaN(parsedFreightId) && parsedFreightId > 0;
+
+        if (!hasFreightId && !hasOrderId) {
             return res.status(400).json({
                 success: false,
-                message: "Please select order"
+                message: "Please select freight or order"
             });
         }
 
@@ -26179,74 +26297,203 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
 
         });
 
-        // CHECK EXISTING INVOICE
+        let finalOrderId;
+        let finalOrderNumber = null;
+        let freightId = null;
+        let existingInvoice = [];
 
-        const existingInvoice = await new Promise((resolve, reject) => {
-
-            connection.query(
-                `
-        SELECT
-            id,
-            reference_no
-        FROM quote_invoice
-        WHERE id = ?
-        AND is_deleted = 0
-        LIMIT 1
-        `,
-                [
-                    req.body.quote_invoice_id || 0
-                ],
-                (err, result) => {
-
-                    if (err) return reject(err);
-
-                    resolve(result);
-
-                }
-            );
-
-        });
-
-        let invoiceId;
-        let referenceNo;
-
-        const orderResult = await new Promise((resolve, reject) => {
-
-            connection.query(
-                `
-        SELECT
-            id,
-            freight_id
-        FROM tbl_orders
-        WHERE id = ?
-        LIMIT 1
-        `,
-                [order_id],
-                (err, result) => {
-
-                    if (err) return reject(err);
-
-                    resolve(result);
-
-                }
-            );
-
-        });
-
-        if (!orderResult.length) {
-
-            await new Promise(resolve => {
-                connection.rollback(() => resolve());
+        if (hasFreightId && !hasOrderId) {
+            // User selected freight without selecting order:
+            // Create a new order in tbl_orders from tbl_freight data, then create new invoice
+            const freightResult = await new Promise((resolve, reject) => {
+                connection.query(
+                    `SELECT * FROM tbl_freight WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+                    [parsedFreightId],
+                    (err, result) => {
+                        if (err) return reject(err);
+                        resolve(result);
+                    }
+                );
             });
 
-            return res.status(404).json({
-                success: false,
-                message: "Order not found"
+            if (!freightResult.length) {
+                await new Promise(resolve => {
+                    connection.rollback(() => resolve());
+                });
+                return res.status(404).json({
+                    success: false,
+                    message: "Freight not found"
+                });
+            }
+
+            const freight = freightResult[0];
+            freightId = freight.id;
+
+            const orderInsertSql = `
+                INSERT INTO tbl_orders (
+                    freight_id,
+                    client_id,
+                    client_name,
+                    goods_description,
+                    dimensions,
+                    weight,
+                    cartons,
+                    CBM,
+                    collection_from,
+                    delivery_to,
+                    freight_type,
+                    supplier_id,
+                    warehouse_status,
+                    date_of_collection,
+                    commerical_invoice,
+                    customs_clearing,
+                    freight,
+                    cargo_pickup_country,
+                    cargo_pickup_town,
+                    cargo_des_country,
+                    cargo_des_town,
+                    mode_of_transport,
+                    terms,
+                    shipper,
+                    special_comments,
+                    shipper_email,
+                    shipper_tel,
+                    shipper_address,
+                    added_by
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(),
+                    '', 'NO', ?, ?, '', ?, '', ?, ?, ?, '', '', '', '', ?
+                )
+            `;
+
+            const orderParams = [
+                freight.id,
+                freight.client_id || client_id || null,
+                freight.client_name || client_name || freight.client_ref_name || null,
+                freight.product_desc || freight.nature_of_goods || null,
+                freight.dimension ? String(freight.dimension) : null,
+                freight.weight ? String(freight.weight) : null,
+                freight.no_of_packages ? String(freight.no_of_packages) : '0',
+                freight.dimension ? String(freight.dimension) : null,
+                freight.collection_from || 0,
+                freight.delivery_to || 0,
+                freight.freight || freight.freight_type || null,
+                supplier_id || freight.confirmed_supplier_id || freight.collection_supplier_id || null,
+                (freight.assign_warehouse == 'Yes' || freight.warehouse_status == 1) ? 1 : 0,
+                (freight.freight == 'Yes' || freight.freight == 'No') ? freight.freight : 'Yes',
+                freight.country_of_origin || freight.collection_address || '',
+                freight.delivery_address || '',
+                freight.freight || '',
+                freight.incoterm || '',
+                freight.shipper_name || '',
+                (req.user && req.user.id) ? req.user.id : (freight.added_by || 1)
+            ];
+
+            const insertOrderRes = await new Promise((resolve, reject) => {
+                connection.query(orderInsertSql, orderParams, (err, res) => {
+                    if (err) return reject(err);
+                    resolve(res);
+                });
             });
 
+            finalOrderId = insertOrderRes.insertId;
+
+            // Ensure order_number is set
+            await new Promise((resolve, reject) => {
+                connection.query(
+                    `UPDATE tbl_orders SET order_number = CONCAT('OR000', id) WHERE id = ? AND (order_number IS NULL OR order_number = '')`,
+                    [finalOrderId],
+                    err => {
+                        if (err) return reject(err);
+                        resolve();
+                    }
+                );
+            });
+
+            const fetchedOrder = await new Promise((resolve, reject) => {
+                connection.query(
+                    `SELECT id, order_number FROM tbl_orders WHERE id = ? LIMIT 1`,
+                    [finalOrderId],
+                    (err, rows) => {
+                        if (err) return reject(err);
+                        resolve(rows);
+                    }
+                );
+            });
+            finalOrderNumber = fetchedOrder.length ? fetchedOrder[0].order_number : `OR000${finalOrderId}`;
+
+            // Auto warehouse assign if applicable
+            if (freight.assign_warehouse == 'Yes' || freight.warehouse_status == 1) {
+                await new Promise((resolve, reject) => {
+                    connection.query(
+                        `INSERT INTO warehouse_assign_order (freight_id, order_id, warehouse_status) VALUES (?, ?, 1)`,
+                        [freight.id, finalOrderId],
+                        err => {
+                            if (err) return reject(err);
+                            resolve();
+                        }
+                    );
+                });
+            }
+
+            // New order created, so no existing invoice exists
+            existingInvoice = [];
+
+        } else {
+            // User provided order_id
+            const orderResult = await new Promise((resolve, reject) => {
+                connection.query(
+                    `SELECT id, order_number, freight_id FROM tbl_orders WHERE id = ? LIMIT 1`,
+                    [parsedOrderId],
+                    (err, result) => {
+                        if (err) return reject(err);
+                        resolve(result);
+                    }
+                );
+            });
+
+            if (!orderResult.length) {
+                await new Promise(resolve => {
+                    connection.rollback(() => resolve());
+                });
+                return res.status(404).json({
+                    success: false,
+                    message: "Order not found"
+                });
+            }
+
+            finalOrderId = parsedOrderId;
+            finalOrderNumber = orderResult[0].order_number;
+            freightId = parsedFreightId || orderResult[0].freight_id || null;
+
+            // Check existing invoice by quote_invoice_id if provided
+            if (req.body.quote_invoice_id) {
+                existingInvoice = await new Promise((resolve, reject) => {
+                    connection.query(
+                        `SELECT id, reference_no FROM quote_invoice WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+                        [req.body.quote_invoice_id],
+                        (err, result) => {
+                            if (err) return reject(err);
+                            resolve(result);
+                        }
+                    );
+                });
+            }
+
+            // If not found by quote_invoice_id, check if an invoice already exists for this order_id
+            if (!existingInvoice.length) {
+                existingInvoice = await new Promise((resolve, reject) => {
+                    connection.query(
+                        `SELECT id, reference_no FROM quote_invoice WHERE order_id = ? AND is_deleted = 0 LIMIT 1`,
+                        [finalOrderId],
+                        (err, result) => {
+                            if (err) return reject(err);
+                            resolve(result);
+                        }
+                    );
+                });
+            }
         }
-
-        const freightId = orderResult[0].freight_id || null;
 
         // UPDATE HEADER
 
@@ -26284,7 +26531,7 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
                     [
                         supplier_id,
                         freightId || null,
-                        order_id || null,
+                        finalOrderId || null,
                         client_id || null,
                         client_name || null,
                         customer_invoice_no || null,
@@ -26346,7 +26593,7 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
                     [
                         supplier_id,
                         freightId,
-                        order_id || null,
+                        finalOrderId || null,
                         client_id || null,
                         client_name || null,
                         customer_invoice_no || null,
@@ -26412,7 +26659,8 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
             UPDATE tbl_freight
             SET
                 quote_invoice_id = ?,
-                quote_invoice_date = NOW()
+                quote_invoice_date = NOW(),
+                order_status = 1
             WHERE id = ?
             `,
                     [
@@ -26642,7 +26890,9 @@ const addUpdateNewFreightQuoteInvoice = async (req, res) => {
                 ? "Quote Invoice Updated Successfully"
                 : "Quote Invoice Added Successfully",
             quote_invoice_id: invoiceId,
-            reference_no: referenceNo
+            reference_no: referenceNo,
+            order_id: finalOrderId,
+            order_number: finalOrderNumber
         });
 
     } catch (error) {
@@ -27338,7 +27588,7 @@ const getAllNewFreightQuoteInvoices = async (req, res) => {
                         ON fqe.id = qi.freight_quote_estimate_id
 
                     LEFT JOIN tbl_freight tf
-                        ON tf.id = fqe.freight_id
+                        ON tf.id = qi.freight_id
 
                     LEFT JOIN tbl_orders ord
                         ON ord.id = qi.order_id
@@ -27933,10 +28183,10 @@ const createQuoteInvoice = async (req, res) => {
                     id,
                     reference_no
                 FROM quote_invoice
-                WHERE freight_quote_estimate_id = ? and is_deleted = 0
+                WHERE (order_id = ? OR freight_quote_estimate_id = ?) and is_deleted = 0
                 LIMIT 1
                 `,
-                [freight_quote_estimate_id],
+                [orderId, freight_quote_estimate_id],
                 (err, result) => {
 
                     if (err) return reject(err);
@@ -27948,18 +28198,18 @@ const createQuoteInvoice = async (req, res) => {
 
         });
 
-        // if (invoiceResult.length) {
+        if (invoiceResult.length) {
 
-        //     await new Promise(resolve => {
-        //         connection.rollback(() => resolve());
-        //     });
+            await new Promise(resolve => {
+                connection.rollback(() => resolve());
+            });
 
-        //     return res.status(400).json({
-        //         success: false,
-        //         message: "Invoice already created for this Freight Quote"
-        //     });
+            return res.status(400).json({
+                success: false,
+                message: "Invoice already created for this freight order"
+            });
 
-        // }
+        }
 
         // ===========================
         // FETCH QUOTE DETAILS
@@ -28325,6 +28575,47 @@ const getFreightOrderList = async (req, res) => {
             return res.status(200).json({
                 success: true,
                 message: "Freight Order List fetched successfully",
+                data: result
+            });
+
+        });
+
+    } catch (error) {
+
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+
+    }
+
+};
+
+const getFreightNumberList = async (req, res) => {
+
+    try {
+
+        const query = `
+            SELECT
+                id AS freight_id,
+                freight_number
+            FROM tbl_freight
+            WHERE is_deleted = 0
+            ORDER BY id DESC;
+        `;
+
+        con.query(query, (err, result) => {
+
+            if (err) {
+                return res.status(500).json({
+                    success: false,
+                    message: err.message
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: "Freight Number List fetched successfully",
                 data: result
             });
 
@@ -34550,7 +34841,7 @@ const getCustomerBalancesDaysOutstandingReport = async (req, res) => {
                             document_no: inv.document_no,
                             customer: inv.document_no,
                             order_id: inv.order_id || null,
-                            reference: inv.allocated_payment > 0 
+                            reference: inv.allocated_payment > 0
                                 ? `${inv.reference} (Part Paid: ${inv.allocated_payment.toFixed(2)})`
                                 : inv.reference,
                             type: "invoice",
@@ -34583,8 +34874,8 @@ const getCustomerBalancesDaysOutstandingReport = async (req, res) => {
                             document_no: pmt.document_no,
                             customer: pmt.document_no,
                             order_id: pmt.order_id || null,
-                            reference: pmt.allocated_to_invoices > 0 
-                                ? `${pmt.reference} (Unapplied Balance)` 
+                            reference: pmt.allocated_to_invoices > 0
+                                ? `${pmt.reference} (Unapplied Balance)`
                                 : (pmt.reference || "Unallocated Receipt"),
                             type: "receipt",
                             days_120: pKey === "days_120" ? txAmt : 0,
@@ -41610,6 +41901,6 @@ module.exports = {
     getCompanyAddressWithBankDetails, confirmCollectionCompletion, addUpdateCollectionDelivery, getCustomerQuotesReport, getCustomerInvoicesReport, getCustomerBalancesOutstandingReport, getCustomerReceiptsReport,
     GetCustomerQuoteReportById, getCustomerQuotesByItemReport, getSalesByCustomerReport, getQuoteByCustomerReport, getSalesByCustomerSummaryReport, GetSalesByItemReport, getSalesBySalesRepReport, getQuotesSalesBySalesRepReport, getSupplierBalancesDaysOutstandingReport,
     getSupplierInvoicesReport, GetCollectionDelivery, GetCollectionDeliveryDetails, assignCollectionDeliveryToSupplier, qouteEstimateDetailsByFreight, getBatchReport, getCustomerBalancesDaysOutstandingReport,
-    getSupplierWarehouseDaysOutstandingReport, getWarehouseDaysOutstandingReport, getCustomerStatementReport,
+    getSupplierWarehouseDaysOutstandingReport, getWarehouseDaysOutstandingReport, getCustomerStatementReport, getFreightNumberList,
     newSalesByCustomerReport, newSalesByCustomerOrderReport, newSalesByItemReport, newSalesByItemOrderReport, newSalesBySalesRepReport, newSalesBySalesRepOrderReport, updateFreightQuoteHistoryStatus, viewFreightQuoteStatusHistory, getNewAdminFrieghtComponentList
 }

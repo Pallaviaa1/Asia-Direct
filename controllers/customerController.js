@@ -288,55 +288,154 @@ const Get_ClientList = async (req, res) => {
 };
 
 
+// const updateClient = async (req, res) => {
+//     const errors = validationResult(req);
+//     if (!errors.isEmpty()) {
+//         return res.status(400).json({
+//             success: false,
+//             errors: errors.array()
+//         });
+//     }
+//     try {
+//         const { client_id, client_name, email, client_ref, contact_person,
+//             cellphone, telephone, country_code, address_1, address_2, city, province, country, code, company_id, importers_ref, tax_ref } = req.body;
+//         let sql = "Select * from tbl_users where (email = ? OR telephone = ?) AND id <> ? AND is_deleted=?";
+//         await con.query(sql, [email, telephone, client_id, 0], (err, data) => {
+//             if (err) throw err;
+//             if (data.length > 0) {
+//                 res.status(400).send({
+//                     success: false,
+//                     message: "Email or phone number already exists !"
+//                 })
+//             }
+//             else {
+//                 const updateQuery = `update tbl_users set full_name=?, email=?, client_ref=?, contact_person=?, cellphone=?, 
+//                     telephone=?, country_code=?, address_1=?, address_2=?, city=?, province=?, country=?, code=?, company_id=?, importers_ref=?, tax_ref=? where id=?`;
+//                 con.query(updateQuery, [client_name, email, client_ref, contact_person,
+//                     cellphone, telephone, country_code, address_1, address_2, city, province, country, code, company_id, importers_ref, tax_ref, client_id], (err, updateData) => {
+//                         if (err) throw err;
+//                         if (updateData.affectedRows > 0) {
+//                             res.status(200).send({
+//                                 success: true,
+//                             })
+//                         }
+//                         else {
+//                             res.status(400).send({
+//                                 success: false,
+//                                 message: "Failed to update Details"
+//                             })
+//                         }
+//                     })
+//             }
+//         })
+
+//     }
+//     catch (error) {
+//         res.status(500).send({
+//             success: false,
+//             message: error.message
+//         })
+//     }
+// }
+
 const updateClient = async (req, res) => {
     const errors = validationResult(req);
+
     if (!errors.isEmpty()) {
         return res.status(400).json({
             success: false,
             errors: errors.array()
         });
     }
-    try {
-        const { client_id, client_name, email, client_ref, contact_person,
-            cellphone, telephone, country_code, address_1, address_2, city, province, country, code, company_id, importers_ref, tax_ref } = req.body;
-        let sql = "Select * from tbl_users where (email = ? OR telephone = ?) AND id <> ? AND is_deleted=?";
-        await con.query(sql, [email, telephone, client_id, 0], (err, data) => {
-            if (err) throw err;
-            if (data.length > 0) {
-                res.status(400).send({
-                    success: false,
-                    message: "Email or phone number already exists !"
-                })
-            }
-            else {
-                const updateQuery = `update tbl_users set full_name=?, email=?, client_ref=?, contact_person=?, cellphone=?, 
-                    telephone=?, country_code=?, address_1=?, address_2=?, city=?, province=?, country=?, code=?, company_id=?, importers_ref=?, tax_ref=? where id=?`;
-                con.query(updateQuery, [client_name, email, client_ref, contact_person,
-                    cellphone, telephone, country_code, address_1, address_2, city, province, country, code, company_id, importers_ref, tax_ref, client_id], (err, updateData) => {
-                        if (err) throw err;
-                        if (updateData.affectedRows > 0) {
-                            res.status(200).send({
-                                success: true,
-                            })
-                        }
-                        else {
-                            res.status(400).send({
-                                success: false,
-                                message: "Failed to update Details"
-                            })
-                        }
-                    })
-            }
-        })
 
-    }
-    catch (error) {
-        res.status(500).send({
+    try {
+        const {
+            client_id, client_name, email, client_ref, contact_person,
+            cellphone, telephone, country_code, address_1, address_2,
+            city, province, country, code, company_id, importers_ref,
+            tax_ref, password
+        } = req.body;
+
+        let sql = `SELECT * FROM tbl_users
+                   WHERE (email = ? OR telephone = ?)
+                   AND id <> ? AND is_deleted = ?`;
+
+        con.query(sql, [email, telephone, client_id, 0], async (err, data) => {
+            if (err) {
+                return res.status(500).json({
+                    success: false,
+                    message: err.message
+                });
+            }
+
+            if (data.length > 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Email or phone number already exists!"
+                });
+            }
+
+            try {
+                let updateQuery = `UPDATE tbl_users SET
+                    full_name=?, email=?, client_ref=?, contact_person=?,
+                    cellphone=?, telephone=?, country_code=?, address_1=?,
+                    address_2=?, city=?, province=?, country=?, code=?,
+                    company_id=?, importers_ref=?, tax_ref=?`;
+
+                let values = [
+                    client_name, email, client_ref, contact_person,
+                    cellphone, telephone, country_code, address_1,
+                    address_2, city, province, country, code,
+                    company_id, importers_ref, tax_ref
+                ];
+
+                // Update password only if provided
+                if (password && password.trim() !== "") {
+                    const hashedPassword = await bcrypt.hash(password, 10);
+
+                    updateQuery += `, password=?`;
+                    values.push(hashedPassword);
+                }
+
+                updateQuery += ` WHERE id=?`;
+                values.push(client_id);
+
+                con.query(updateQuery, values, (err, updateData) => {
+                    if (err) {
+                        return res.status(500).json({
+                            success: false,
+                            message: err.message
+                        });
+                    }
+
+                    if (updateData.affectedRows > 0) {
+                        return res.status(200).json({
+                            success: true,
+                            message: "Client updated successfully"
+                        });
+                    } else {
+                        return res.status(400).json({
+                            success: false,
+                            message: "Failed to update Details"
+                        });
+                    }
+                });
+
+            } catch (error) {
+                return res.status(500).json({
+                    success: false,
+                    message: error.message
+                });
+            }
+        });
+
+    } catch (error) {
+        return res.status(500).json({
             success: false,
             message: error.message
-        })
+        });
     }
-}
+};
 
 const GetClientById = async (req, res) => {
     try {
@@ -2719,7 +2818,7 @@ const AddfreightByCustomer = async (req, res) => {
         // Extracting data from req.body
         const {
             client_id, date, commodity, fcl_lcl, product_desc, collection_from, freight, freight_type, shipment_ref, dimension, weight, user_type,
-            shipment_origin, shipment_des, comment, no_of_packages, package_type, collection_address, delivery_address,
+            shipment_origin, shipment_des, comment, incoterm, no_of_packages, package_type, collection_address, delivery_address,
             nature_of_goods, delivery_to, port_of_loading, post_of_discharge, auto_calculate, add_attachments, sea_freight_option, road_freight_option, assign_for_estimate, insurance, quote_received, client_quoted, assign_to_transporter, send_to_warehouse, assign_warehouse, assign_to_clearing, weight_unit, dimension_unit
         } = req.body;
         // console.log(req.body);
@@ -2730,14 +2829,14 @@ const AddfreightByCustomer = async (req, res) => {
             if (err) throw err;
 
             const insertQuery = `INSERT INTO tbl_freight (client_id, commodity, date, fcl_lcl, product_desc, collection_from, freight, freight_type,
-                shipment_origin, shipment_des, shipment_ref, dimension, weight, user_type, comment, no_of_packages, package_type,
+                shipment_origin, shipment_des, shipment_ref, dimension, weight, user_type, comment, incoterm, no_of_packages, package_type,
                 collection_address, delivery_address, nature_of_goods, delivery_to, port_of_loading, post_of_discharge, auto_calculate,
                 added_by, add_attachments, sea_freight_option, road_freight_option, freight_number, assign_for_estimate, insurance, quote_received, client_quoted, assign_to_transporter, send_to_warehouse, assign_warehouse, assign_to_clearing, weight_unit, dimension_unit  )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ,?,?, ?,?,?,?,?,?, ?, ? )`;
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? ,?,?, ?,?,?,?,?,?, ?, ? )`;
 
             con.query(insertQuery, [
                 client_id, commodity, date, fcl_lcl || null, product_desc, collection_from, freight, freight_type, shipment_origin, shipment_des,
-                shipment_ref, dimension, weight, user_type, comment, no_of_packages, package_type, collection_address,
+                shipment_ref, dimension, weight, user_type, comment, incoterm, no_of_packages, package_type, collection_address,
                 delivery_address, nature_of_goods, delivery_to, port_of_loading, post_of_discharge, auto_calculate, 2, add_attachments,
                 sea_freight_option, road_freight_option, freightNumber, assign_for_estimate, insurance, quote_received, client_quoted, assign_to_transporter, send_to_warehouse, assign_warehouse, assign_to_clearing, weight_unit, dimension_unit
             ], (err, data) => {
@@ -5274,7 +5373,7 @@ const deleteQueries = async (req, res) => {
         }
         con.query(`DELETE FROM tbl_queries WHERE id = ?`, [query_id], (err) => {
             if (err) throw err;
-            con.query(`DELETE FROM tbl_query_timeline WHERE query_id = ?`, [query_id], () => {});
+            con.query(`DELETE FROM tbl_query_timeline WHERE query_id = ?`, [query_id], () => { });
             res.status(200).send({
                 success: true,
                 message: "Query Deleted Successfully"

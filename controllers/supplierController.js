@@ -18,6 +18,7 @@ const AddSupplier = (req, res) => {
 
     try {
         const {
+            supplier_company_id,
             supplier_name,
             supplier_email,
             password,
@@ -48,18 +49,56 @@ const AddSupplier = (req, res) => {
                 });
             }
 
+            let resolvedCompanyId = null;
+            let resolvedCompanyName = company_name ?? null;
+            let resolvedAddress = address ?? null;
+            let resolvedCountryBased = country_based ?? null;
+            let resolvedServiceType = service_type ?? null;
+
+            if (supplier_company_id !== undefined && supplier_company_id !== null && supplier_company_id !== "") {
+                const parsedCompanyId = Number(supplier_company_id);
+                if (!Number.isInteger(parsedCompanyId) || parsedCompanyId <= 0) {
+                    return res.status(400).json({
+                        success: false,
+                        message: "Invalid supplier_company_id"
+                    });
+                }
+
+                const companyRows = await new Promise((resolve, reject) => {
+                    con.query(
+                        `SELECT id, company_name, address, country_based, service_type FROM tbl_supplier_company WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+                        [parsedCompanyId],
+                        (cErr, rows) => (cErr ? reject(cErr) : resolve(rows))
+                    );
+                });
+
+                if (!companyRows.length) {
+                    return res.status(404).json({
+                        success: false,
+                        message: "Supplier company not found"
+                    });
+                }
+
+                resolvedCompanyId = companyRows[0].id;
+                resolvedCompanyName = resolvedCompanyName || companyRows[0].company_name;
+                resolvedAddress = resolvedAddress || companyRows[0].address;
+                resolvedCountryBased = resolvedCountryBased || companyRows[0].country_based;
+                resolvedServiceType = resolvedServiceType || companyRows[0].service_type;
+            }
+
             // Hash password
             const encryptedPassword = await hashPassword(password);
 
             const insertQuery = `
                 INSERT INTO tbl_suppliers 
-                (name, email, password, country, country_code, phone_no, user_type, company_name, address, country_based, service_type)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (supplier_company_id, name, email, password, country, country_code, phone_no, user_type, company_name, address, country_based, service_type)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `;
 
             con.query(
                 insertQuery,
                 [
+                    resolvedCompanyId,
                     supplier_name,
                     supplier_email,
                     encryptedPassword,
@@ -67,10 +106,10 @@ const AddSupplier = (req, res) => {
                     country_code,
                     phone_no,
                     user_type,
-                    company_name,
-                    address,
-                    country_based,
-                    service_type
+                    resolvedCompanyName,
+                    resolvedAddress,
+                    resolvedCountryBased,
+                    resolvedServiceType
                 ],
                 (err, result) => {
                     if (err) {
@@ -81,6 +120,8 @@ const AddSupplier = (req, res) => {
                         success: true,
                         message: "Supplier added successfully",
                         supplier_id: result.insertId,
+                        supplier_company_id: resolvedCompanyId,
+                        company_name: resolvedCompanyName,
                         user_type: user_type
                     });
                 }
@@ -95,7 +136,16 @@ const AddSupplier = (req, res) => {
 const LoginSupplier = (req, res) => {
     const { email, password } = req.body;
 
-    const query = `SELECT * FROM tbl_suppliers WHERE email=? AND is_deleted=0`;
+    const query = `
+        SELECT
+            s.*,
+            sc.company_name AS linked_company_name,
+            sc.status AS company_status,
+            sc.is_deleted AS company_is_deleted
+        FROM tbl_suppliers s
+        LEFT JOIN tbl_supplier_company sc ON sc.id = s.supplier_company_id
+        WHERE s.email = ? AND s.is_deleted = 0
+    `;
 
     con.query(query, [email], (err, rows) => {
         if (err) {
@@ -110,6 +160,13 @@ const LoginSupplier = (req, res) => {
         }
 
         const supplier = rows[0];
+
+        if (supplier.supplier_company_id && (supplier.company_is_deleted === 1 || supplier.company_status === 0)) {
+            return res.status(403).json({
+                success: false,
+                message: "Associated supplier company is inactive or deleted"
+            });
+        }
 
         // Password Check
         const isMatch = bcrypt.compareSync(password, supplier.password);
@@ -133,6 +190,8 @@ const LoginSupplier = (req, res) => {
             message: loginType,
             data: {
                 id: supplier.id,
+                supplier_company_id: supplier.supplier_company_id || null,
+                company_name: supplier.linked_company_name || supplier.company_name || null,
                 name: supplier.name,
                 email: supplier.email,
                 user_type: supplier.user_type
@@ -146,6 +205,8 @@ const SupplierList = async (req, res) => {
         const selectQuery = `
             SELECT 
                 tbl_suppliers.id, 
+                tbl_suppliers.supplier_company_id,
+                COALESCE(NULLIF(sc.company_name, ''), tbl_suppliers.company_name) AS company_name,
                 tbl_suppliers.name, 
                 tbl_suppliers.email, 
                 tbl_suppliers.country, 
@@ -153,6 +214,7 @@ const SupplierList = async (req, res) => {
                 tbl_suppliers.phone_no, 
                 c.name AS country_name
             FROM tbl_suppliers
+            LEFT JOIN tbl_supplier_company sc ON sc.id = tbl_suppliers.supplier_company_id AND sc.is_deleted = 0
             LEFT JOIN countries c ON c.id = tbl_suppliers.country
             WHERE tbl_suppliers.is_deleted = ?
             ORDER BY tbl_suppliers.created_at DESC
@@ -191,6 +253,8 @@ const getSupplierList = async (req, res) => {
         const selectQuery = `
             SELECT 
                 tbl_suppliers.id, 
+                tbl_suppliers.supplier_company_id,
+                COALESCE(NULLIF(sc.company_name, ''), tbl_suppliers.company_name) AS company_name,
                 tbl_suppliers.name, 
                 tbl_suppliers.email, 
                 tbl_suppliers.country, 
@@ -198,6 +262,7 @@ const getSupplierList = async (req, res) => {
                 tbl_suppliers.phone_no, 
                 c.name AS country_name
             FROM tbl_suppliers
+            LEFT JOIN tbl_supplier_company sc ON sc.id = tbl_suppliers.supplier_company_id AND sc.is_deleted = 0
             LEFT JOIN countries c ON c.id = tbl_suppliers.country
             WHERE tbl_suppliers.is_deleted = ? and user_type = 1
             ORDER BY tbl_suppliers.created_at DESC
@@ -236,6 +301,8 @@ const getWarehouseSupplierList = async (req, res) => {
         const selectQuery = `
             SELECT 
                 tbl_suppliers.id, 
+                tbl_suppliers.supplier_company_id,
+                COALESCE(NULLIF(sc.company_name, ''), tbl_suppliers.company_name) AS company_name,
                 tbl_suppliers.name, 
                 tbl_suppliers.email, 
                 tbl_suppliers.country, 
@@ -243,6 +310,7 @@ const getWarehouseSupplierList = async (req, res) => {
                 tbl_suppliers.phone_no, 
                 c.name AS country_name
             FROM tbl_suppliers
+            LEFT JOIN tbl_supplier_company sc ON sc.id = tbl_suppliers.supplier_company_id AND sc.is_deleted = 0
             LEFT JOIN countries c ON c.id = tbl_suppliers.country
             WHERE tbl_suppliers.is_deleted = ? and user_type = 2
             ORDER BY tbl_suppliers.created_at DESC
@@ -278,10 +346,15 @@ const getWarehouseSupplierList = async (req, res) => {
 
 const NewSupplierList = async (req, res) => {
     try {
-        const { search, page = 1, limit = 10 } = req.body;
+        const { search, supplier_company_id, page = 1, limit = 10 } = req.body;
 
         let condition = `WHERE tbl_suppliers.is_deleted = ?`;
         let params = [0];
+
+        if (supplier_company_id) {
+            condition += ` AND tbl_suppliers.supplier_company_id = ?`;
+            params.push(Number(supplier_company_id));
+        }
 
         // Add global search condition across multiple fields
         if (search) {
@@ -290,15 +363,18 @@ const NewSupplierList = async (req, res) => {
                 OR tbl_suppliers.email LIKE ?
                 OR tbl_suppliers.country LIKE ? 
                 OR tbl_suppliers.phone_no LIKE ?
+                OR tbl_suppliers.company_name LIKE ?
+                OR sc.company_name LIKE ?
                 OR c.name LIKE ?
             )`;
             const searchParam = `%${search}%`;
-            params.push(searchParam, searchParam, searchParam, searchParam, searchParam);
+            params.push(searchParam, searchParam, searchParam, searchParam, searchParam, searchParam, searchParam);
         }
 
         // Build base query for joins and conditions
         const baseQuery = `
             FROM tbl_suppliers
+            LEFT JOIN tbl_supplier_company sc ON sc.id = tbl_suppliers.supplier_company_id AND sc.is_deleted = 0
             LEFT JOIN countries c ON c.id = tbl_suppliers.country
             ${condition}
         `;
@@ -319,13 +395,14 @@ const NewSupplierList = async (req, res) => {
         const selectQuery = `
             SELECT 
                 tbl_suppliers.id, 
+                tbl_suppliers.supplier_company_id,
                 tbl_suppliers.name, 
                 tbl_suppliers.email, 
                 tbl_suppliers.country, 
                 tbl_suppliers.country_code, 
                 tbl_suppliers.phone_no,
                 tbl_suppliers.user_type,
-                tbl_suppliers.company_name,
+                COALESCE(NULLIF(sc.company_name, ''), tbl_suppliers.company_name) AS company_name,
                 tbl_suppliers.address,
                 tbl_suppliers.country_based,
                 tbl_suppliers.service_type,
@@ -363,10 +440,22 @@ const NewSupplierList = async (req, res) => {
     }
 };
 
+const queryAsync = (sql, params = []) => {
+    return new Promise((resolve, reject) => {
+        con.query(sql, params, (err, result) => {
+            if (err) {
+                return reject(err);
+            }
+            resolve(result);
+        });
+    });
+};
+
 const UpdateSupplier = async (req, res) => {
     try {
         const {
             supplier_id,
+            supplier_company_id,
             supplier_email,
             supplier_name,
             country,
@@ -376,92 +465,169 @@ const UpdateSupplier = async (req, res) => {
             company_name,
             address,
             country_based,
-            service_type
+            service_type,
+            user_type
         } = req.body;
 
+        // Required field validation
         if (!supplier_id || !supplier_email || !supplier_name) {
-            return res.status(400).send({
+            return res.status(400).json({
                 success: false,
                 message: "supplier_id, supplier_email, and supplier_name are required"
             });
         }
 
-        let profile = req.file ? req.file.filename : null;
+        // Supplier ID validation
+        if (
+            !Number.isInteger(Number(supplier_id)) ||
+            Number(supplier_id) <= 0
+        ) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid supplier_id"
+            });
+        }
 
-        //  Check email already exists for another supplier
-        const checkEmailSql = `
-            SELECT id
-            FROM tbl_suppliers
-            WHERE email = ? AND id <> ? AND is_deleted = 0
+        // Check supplier exists
+        const supplier = await queryAsync(
+            `SELECT id, supplier_company_id FROM tbl_suppliers
+             WHERE id = ? AND is_deleted = 0`,
+            [supplier_id]
+        );
+
+        if (supplier.length === 0) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier not found"
+            });
+        }
+
+        // Check duplicate email
+        const existingEmail = await queryAsync(
+            `SELECT id FROM tbl_suppliers
+             WHERE email = ?
+             AND id <> ?
+             AND is_deleted = 0`,
+            [supplier_email, supplier_id]
+        );
+
+        if (existingEmail.length > 0) {
+            return res.status(400).json({
+                success: false,
+                message: "Email already exists!"
+            });
+        }
+
+        let resolvedCompanyId = supplier[0].supplier_company_id || null;
+        let resolvedCompanyName = company_name ?? null;
+        let resolvedAddress = address ?? null;
+        let resolvedCountryBased = country_based ?? null;
+        let resolvedServiceType = service_type ?? null;
+
+        if (supplier_company_id !== undefined && supplier_company_id !== null && supplier_company_id !== "") {
+            const parsedCompanyId = Number(supplier_company_id);
+            if (!Number.isInteger(parsedCompanyId) || parsedCompanyId <= 0) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid supplier_company_id"
+                });
+            }
+
+            const companyRows = await queryAsync(
+                `SELECT id, company_name, address, country_based, service_type FROM tbl_supplier_company WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+                [parsedCompanyId]
+            );
+            if (!companyRows.length) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Supplier company not found"
+                });
+            }
+
+            resolvedCompanyId = companyRows[0].id;
+            resolvedCompanyName = resolvedCompanyName || companyRows[0].company_name;
+            resolvedAddress = resolvedAddress || companyRows[0].address;
+            resolvedCountryBased = resolvedCountryBased || companyRows[0].country_based;
+            resolvedServiceType = resolvedServiceType || companyRows[0].service_type;
+        }
+
+        // Build update query
+        let updateQuery = `
+            UPDATE tbl_suppliers SET
+                supplier_company_id = ?,
+                name = ?,
+                email = ?,
+                country = ?,
+                country_code = ?,
+                phone_no = ?,
+                company_name = ?,
+                address = ?,
+                country_based = ?,
+                service_type = ?
         `;
 
-        con.query(checkEmailSql, [supplier_email, supplier_id], async (err, data) => {
-            if (err) {
-                return res.status(500).send({
-                    success: false,
-                    message: "Email check failed",
-                    error: err
-                });
+        let params = [
+            resolvedCompanyId,
+            supplier_name,
+            supplier_email,
+            country ?? null,
+            country_code ?? null,
+            phone_no ?? null,
+            resolvedCompanyName,
+            resolvedAddress,
+            resolvedCountryBased,
+            resolvedServiceType
+        ];
+
+        // Update user_type if provided
+        if (user_type !== undefined) {
+            updateQuery += `, user_type = ?`;
+            params.push(user_type);
+        }
+
+        // Update profile image if uploaded
+        if (req.file) {
+            updateQuery += `, profile = ?`;
+            params.push(req.file.filename);
+        }
+
+        // Update password if provided
+        if (password && password.trim() !== "") {
+            const hashedPassword = await bcrypt.hash(password, 10);
+
+            updateQuery += `, password = ?`;
+            params.push(hashedPassword);
+        }
+
+        // Add WHERE condition
+        updateQuery += ` WHERE id = ? AND is_deleted = 0`;
+        params.push(supplier_id);
+
+        // Execute update query
+        const updateData = await queryAsync(
+            updateQuery,
+            params
+        );
+
+        // Success response
+        return res.status(200).json({
+            success: true,
+            message: "Supplier details updated successfully",
+            data: {
+                supplier_id: supplier_id,
+                supplier_company_id: resolvedCompanyId,
+                company_name: resolvedCompanyName,
+                profile: req.file ? req.file.filename : undefined
             }
-
-            if (data.length > 0) {
-                return res.status(400).send({
-                    success: false,
-                    message: "Email already exists!"
-                });
-            }
-
-            //  Build update query dynamically
-            let updateQuery = `
-                UPDATE tbl_suppliers
-                SET name = ?, email = ?, country = ?, country_code = ?, phone_no = ?, user_type = ?, company_name = ?, address = ?, country_based = ?, service_type = ?
-            `;
-            let params = [supplier_name, supplier_email, country, country_code, phone_no, user_type, company_name, address, country_based, service_type];
-
-            // profile update
-            if (profile) {
-                updateQuery += `, profile = ?`;
-                params.push(profile);
-            }
-
-            // password update (optional)
-            if (password) {
-                const hashedPassword = await bcrypt.hash(password, 10);
-                updateQuery += `, password = ?`;
-                params.push(hashedPassword);
-            }
-
-            updateQuery += ` WHERE id = ?`;
-            params.push(supplier_id);
-
-            //  Execute update
-            con.query(updateQuery, params, (err, updateData) => {
-                if (err) {
-                    return res.status(500).send({
-                        success: false,
-                        message: "Failed to update supplier",
-                        error: err
-                    });
-                }
-
-                if (updateData.affectedRows > 0) {
-                    return res.status(200).send({
-                        success: true,
-                        message: "Supplier details updated successfully"
-                    });
-                } else {
-                    return res.status(400).send({
-                        success: false,
-                        message: "No changes made or invalid supplier_id"
-                    });
-                }
-            });
         });
 
     } catch (error) {
-        return res.status(500).send({
+        console.error("UpdateSupplier Error:", error);
+
+        return res.status(500).json({
             success: false,
-            message: error.message
+            message: "Failed to update supplier",
+            error: error.message
         });
     }
 };
@@ -476,7 +642,18 @@ const GetSupplierByid = async (req, res) => {
             })
         }
         else {
-            const selectQuery = `select * from tbl_suppliers where id=?`;
+            const selectQuery = `
+                SELECT
+                    s.*,
+                    COALESCE(NULLIF(sc.company_name, ''), s.company_name) AS company_name,
+                    sc.email AS company_email,
+                    sc.address AS company_address,
+                    sc.service_type AS company_service_type,
+                    sc.country_based AS company_country_based
+                FROM tbl_suppliers s
+                LEFT JOIN tbl_supplier_company sc ON sc.id = s.supplier_company_id AND sc.is_deleted = 0
+                WHERE s.id = ?
+            `;
             await con.query(selectQuery, [supplier_id], (err, data) => {
                 if (err) throw err;
                 if (data.length > 0) {
@@ -840,9 +1017,9 @@ const updateSupplierStatusOfFreight = async (req, res) => {
 };
 
 const GetSupplierFreights = (req, res) => {
-    const supplier_id = parseInt(req.body.supplier_id);
+    const supplier_id = parseInt(req.body.supplier_id, 10);
 
-    if (!supplier_id)
+    if (!supplier_id || isNaN(supplier_id) || supplier_id <= 0)
         return res.status(400).json({ success: false, message: "supplier_id required" });
 
     const query = `
@@ -858,8 +1035,22 @@ const GetSupplierFreights = (req, res) => {
             fqe.id as freight_quote_estimate_id,
             fqe.is_approved as approve_status
         FROM tbl_freight f
-        LEFT JOIN freight_quote_estimate fqe ON fqe.freight_id = f.id
-        LEFT JOIN estimate_shipping_quote esq on esq.freight_id = f.id
+        LEFT JOIN freight_quote_estimate fqe
+            ON fqe.id = (
+                SELECT MAX(fqe2.id)
+                FROM freight_quote_estimate fqe2
+                WHERE fqe2.freight_id = f.id
+                  AND fqe2.supplier_id = ?
+                  AND fqe2.quote_type = 'SUPPLIER'
+                  AND fqe2.is_deleted = 0
+            )
+        LEFT JOIN estimate_shipping_quote esq
+            ON esq.id = (
+                SELECT MAX(esq2.id)
+                FROM estimate_shipping_quote esq2
+                WHERE esq2.freight_id = f.id
+                  AND esq2.supplier_id = ?
+            )
         LEFT JOIN shipping_estimate s ON s.freight_id = f.id 
         LEFT JOIN tbl_users u ON u.id = f.client_id
         LEFT JOIN countries AS c ON c.id = f.delivery_to
@@ -870,7 +1061,7 @@ const GetSupplierFreights = (req, res) => {
         ORDER BY f.created_at DESC
     `;
 
-    con.query(query, [supplier_id], (err, data) => {
+    con.query(query, [supplier_id, supplier_id, supplier_id], (err, data) => {
         if (err) return res.status(500).json({ success: false, message: err.message });
 
         res.status(200).json({ success: true, data });
@@ -928,6 +1119,8 @@ const GetSupplierProfile = async (req, res) => {
         const query = `
             SELECT 
                 s.id as supplier_id,
+                s.supplier_company_id,
+                COALESCE(NULLIF(sc.company_name, ''), s.company_name) AS company_name,
                 s.name,
                 s.email,
                 s.country,
@@ -937,7 +1130,9 @@ const GetSupplierProfile = async (req, res) => {
                 s.user_type,
                 s.profile,
                 s.created_at
-            FROM tbl_suppliers s left join countries c ON s.country = c.id
+            FROM tbl_suppliers s
+            LEFT JOIN tbl_supplier_company sc ON sc.id = s.supplier_company_id AND sc.is_deleted = 0
+            LEFT JOIN countries c ON s.country = c.id
             WHERE s.id = ? AND s.is_deleted = 0
         `;
 
@@ -1391,221 +1586,309 @@ const UpdateSupplierProfile = async (req, res) => {
 // };
 
 
-const createOrderAndWarehouse = (req, res) => {
-    const {
-        supplier_id,
-        warehouse_id,
-        warehouse_order_id,
-        courier_waybill_ref,
-        dispatch_date,
-        date_received,
+/**
+ * Generate unique sequential warehouse order reference: AWO-YYYYMMXXXX (e.g. AWO-2026110001)
+ * Automatically increments sequentially and resets to 0001 at the beginning of each new month.
+ * Guaranteed unique in supplier_warehouse_orders database table.
+ */
+const generateWarehouseOrderReference = async (date = new Date()) => {
+    const yearStr = date.getFullYear();
+    const monthStr = String(date.getMonth() + 1).padStart(2, '0');
+    const prefix = `AWO-${yearStr}${monthStr}`; // e.g. AWO-202611
 
-        customer_name,
-        customer_ref,
-        destination_country,
-        collection_from,
-        box_marking,
-        goods_description,
-        package_type,
-        hazardous,
-        hazard_description,
-        total_packages,
-        total_cbm,
-        total_weight,
-        package_comment,
+    const rows = await new Promise((resolve) => {
+        con.query(
+            `SELECT warehouse_order_id FROM supplier_warehouse_orders 
+             WHERE warehouse_order_id LIKE ? 
+             ORDER BY LENGTH(warehouse_order_id) DESC, warehouse_order_id DESC 
+             LIMIT 1`,
+            [`${prefix}%`],
+            (err, res) => resolve(res || [])
+        );
+    });
 
-        damaged_goods,
-        damaged_pkg_qty,
-        damage_comment,
+    let nextSeq = 1;
+    if (rows && rows.length > 0 && rows[0].warehouse_order_id) {
+        const rawRef = String(rows[0].warehouse_order_id).trim();
+        const match = rawRef.match(new RegExp(`^${prefix}(\\d+)$`, 'i'));
+        if (match && match[1]) {
+            nextSeq = parseInt(match[1], 10) + 1;
+        }
+    }
 
-        supplier_company,
-        supplier_person,
-        supplier_contact,
-        supplier_address,
+    let candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+    let isUnique = false;
+    while (!isUnique) {
+        const exists = await new Promise((resolve) => {
+            con.query(
+                'SELECT id FROM supplier_warehouse_orders WHERE warehouse_order_id = ? LIMIT 1',
+                [candidate],
+                (err, r) => resolve(r && r.length > 0)
+            );
+        });
+        if (!exists) {
+            isUnique = true;
+        } else {
+            nextSeq++;
+            candidate = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+        }
+    }
 
-        warehouse_collect,
-        costs_to_collect,
-        warehouse_storage,
-        warehouse_cost,
-        handling_required,
-        handling_cost,
-        warehouse_dispatch,
-        cost_to_dispatch,
+    return candidate;
+};
 
-        warehouse_comment,
-        added_by
-    } = req.body;
-    console.log(req.body)
+const createOrderAndWarehouse = async (req, res) => {
+    try {
+        const {
+            supplier_id,
+            warehouse_id,
+            warehouse_order_id,
+            courier_waybill_ref,
+            dispatch_date,
+            date_received,
 
-    const productImages = req.files?.product_images || [];
-    const damageImages = req.files?.damage_images || [];
-    const documents = req.files?.documents || [];
+            customer_name,
+            customer_ref,
+            destination_country,
+            collection_from,
+            box_marking,
+            goods_description,
+            package_type,
+            hazardous,
+            hazard_description,
+            total_packages,
+            total_cbm,
+            total_weight,
+            package_comment,
 
-    const sql = `
-        INSERT INTO supplier_warehouse_orders (supplier_id,
-            warehouse_id, warehouse_order_id, courier_waybill_ref, dispatch_date, date_received,
+            damaged_goods,
+            damaged_pkg_qty,
+            damage_comment,
 
-            customer_name, customer_ref, destination_country, collection_from,
-            box_marking, goods_description, package_type,
-            hazardous, hazard_description, total_packages,
-            total_cbm, total_weight, package_comment,
+            supplier_company,
+            supplier_person,
+            supplier_contact,
+            supplier_address,
 
-            damaged_goods, damaged_pkg_qty, damage_comment,
+            warehouse_collect,
+            costs_to_collect,
+            warehouse_storage,
+            warehouse_cost,
+            handling_required,
+            handling_cost,
+            warehouse_dispatch,
+            cost_to_dispatch,
 
-            supplier_company, supplier_person, supplier_contact, supplier_address,
+            warehouse_comment,
+            added_by
+        } = req.body;
+        console.log(req.body);
 
-            warehouse_collect, costs_to_collect,
-            warehouse_storage, warehouse_cost,
-            handling_required, handling_cost,
-            warehouse_dispatch, cost_to_dispatch,
-            warehouse_comment, added_by
-        )
-        VALUES (?,?,?,?,?,?,?,
-                ?,?,?,?, ?,?,
-                ?,?,?,?,
-                ?,?,?,
-                ?,?,?,
-                ?,?,?,
-                ?,?, ?,?,
-                ?,?,?,?,
-                ?,?)
-    `;
-    const values = [
-        supplier_id,
-        warehouse_id || null,
-        warehouse_order_id || null,
-        courier_waybill_ref || null,
-        dispatch_date || null,
-        date_received || null,
-        customer_name || null,
-        customer_ref || null,
-        destination_country || null,
-        collection_from || null,
-        box_marking || null,
-        goods_description || null,
-        package_type || null,
-        hazardous || 0,
-        hazard_description || null,
-        total_packages || 0,
-        total_cbm || 0,
-        total_weight || 0,
-        package_comment || null,
-
-        damaged_goods || 0,
-        damaged_pkg_qty || 0,
-        damage_comment || null,
-
-        supplier_company || null,
-        supplier_person || null,
-        supplier_contact || null,
-        supplier_address || null,
-
-        warehouse_collect || 0,
-        costs_to_collect || 0,
-        warehouse_storage || 0,
-        warehouse_cost || 0,
-        handling_required || 0,
-        handling_cost || 0,
-        warehouse_dispatch || 0,
-        cost_to_dispatch || 0,
-
-        warehouse_comment || null,
-        added_by || 1
-    ];
-
-    con.query(sql, values, (err, result) => {
-
-        if (err) {
-            console.error(err);
-            return res.status(500).json({
-                success: false,
-                message: "Insert failed"
-            });
+        // Auto-generate sequential AWO-YYYYMMXXXX reference if not provided or placeholder
+        let finalWarehouseOrderId = null;
+        if (warehouse_order_id && String(warehouse_order_id).trim() && !String(warehouse_order_id).trim().startsWith('WH-')) {
+            finalWarehouseOrderId = String(warehouse_order_id).trim();
+        } else {
+            finalWarehouseOrderId = await generateWarehouseOrderReference();
         }
 
-        const id = result.insertId;
+        const productImages = req.files?.product_images || [];
+        const damageImages = req.files?.damage_images || [];
+        const documents = req.files?.documents || [];
 
-        // //  Generate Warehouse Number
-        // const year = new Date().getFullYear();
-        // const warehouseNumber = `WH-${year}-${String(id).padStart(5, "0")}`;
-
-        // con.query(
-        //     `UPDATE supplier_warehouse_orders SET warehouse_number=? WHERE id=?`,
-        //     [warehouseNumber, id]
-        // );
-
-        //  Save Files
-        const saveFiles = (files, type) => {
-            if (!files.length) return;
-
-            const values = files.map(file => [
-                id,
-                type,
-                file.filename
-            ]);
-
-            con.query(
-                `INSERT INTO supplier_warehouse_files 
-                (supplier_warehouse_id, file_type, file_name) VALUES ?`,
-                [values]
-            );
-        };
-
-        saveFiles(productImages, "product");
-        saveFiles(damageImages, "damage");
-        saveFiles(documents, "document");
-
-        const warehouse_order_id = result.insertId;
-
-        const productSql = `
-    INSERT INTO supplier_warehouse_products (
-        supplier_warehouse_id,
-        product_description,
-        hazardous,
-        date_received,
-        package_type,
-        packages,
-        dimension,
-        weight,
-       date_dispatched,
-        supplier_address,
-        warehouse_collect,
-        costs_to_collect,
-        added_by,
-        warehouse_cost
-    )
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-`;
-
-        const productValues = [
-            warehouse_order_id, // link with order
-            goods_description || null,
-            hazardous || 0,
-            date_received || null,
-            package_type || null,
-            total_packages || 0,
-            total_cbm || null,
-            total_weight || 0,
+        const sql = `
+            INSERT INTO supplier_warehouse_orders (
+                supplier_id,
+                warehouse_id,
+                warehouse_order_id,
+                courier_waybill_ref,
+                dispatch_date,
+                date_received,
+                customer_name,
+                customer_ref,
+                destination_country,
+                collection_from,
+                box_marking,
+                goods_description,
+                package_type,
+                hazardous,
+                hazard_description,
+                total_packages,
+                total_cbm,
+                total_weight,
+                package_comment,
+                damaged_goods,
+                damaged_pkg_qty,
+                damage_comment,
+                supplier_company,
+                supplier_person,
+                supplier_contact,
+                supplier_address,
+                warehouse_collect,
+                costs_to_collect,
+                warehouse_storage,
+                warehouse_cost,
+                handling_required,
+                handling_cost,
+                warehouse_dispatch,
+                cost_to_dispatch,
+                warehouse_comment,
+                added_by
+            )
+            VALUES (?,?,?,?,?,?,?,
+                    ?,?,?,?, ?,?,
+                    ?,?,?,?,
+                    ?,?,?,
+                    ?,?,?,
+                    ?,?,?,
+                    ?,?, ?,?,
+                    ?,?,?,?,
+                    ?,?)
+        `;
+        const values = [
+            supplier_id,
+            warehouse_id || null,
+            finalWarehouseOrderId,
+            courier_waybill_ref || null,
             dispatch_date || null,
+            date_received || null,
+            customer_name || null,
+            customer_ref || null,
+            destination_country || null,
+            collection_from || null,
+            box_marking || null,
+            goods_description || null,
+            package_type || null,
+            hazardous || 0,
+            hazard_description || null,
+            total_packages || 0,
+            total_cbm || 0,
+            total_weight || 0,
+            package_comment || null,
+
+            damaged_goods || 0,
+            damaged_pkg_qty || 0,
+            damage_comment || null,
+
+            supplier_company || null,
+            supplier_person || null,
+            supplier_contact || null,
             supplier_address || null,
-            warehouse_collect || null,
-            costs_to_collect || null,
-            added_by || 1,
-            warehouse_cost || null
+
+            warehouse_collect || 0,
+            costs_to_collect || 0,
+            warehouse_storage || 0,
+            warehouse_cost || 0,
+            handling_required || 0,
+            handling_cost || 0,
+            warehouse_dispatch || 0,
+            cost_to_dispatch || 0,
+
+            warehouse_comment || null,
+            added_by || 1
         ];
 
-        con.query(productSql, productValues, (err) => {
+        con.query(sql, values, (err, result) => {
             if (err) {
-                console.error("Product insert error:", err);
+                console.error(err);
+                return res.status(500).json({
+                    success: false,
+                    message: "Insert failed",
+                    error: err.message
+                });
             }
+
+            const id = result.insertId;
+
+            // Ensure warehouse_order_id is saved
+            con.query(
+                `UPDATE supplier_warehouse_orders SET warehouse_order_id = ? WHERE id = ?`,
+                [finalWarehouseOrderId, id]
+            );
+
+            // Save Files
+            const saveFiles = (files, type) => {
+                if (!files.length) return;
+
+                const fileValues = files.map(file => [
+                    id,
+                    type,
+                    file.filename
+                ]);
+
+                con.query(
+                    `INSERT INTO supplier_warehouse_files 
+                    (supplier_warehouse_id, file_type, file_name) VALUES ?`,
+                    [fileValues]
+                );
+            };
+
+            saveFiles(productImages, "product");
+            saveFiles(damageImages, "damage");
+            saveFiles(documents, "document");
+
+            const productSql = `
+                INSERT INTO supplier_warehouse_products (
+                    supplier_warehouse_id,
+                    product_description,
+                    hazardous,
+                    date_received,
+                    package_type,
+                    packages,
+                    dimension,
+                    weight,
+                    warehouse_ref,
+                    date_dispatched,
+                    supplier_address,
+                    warehouse_collect,
+                    costs_to_collect,
+                    added_by,
+                    warehouse_cost
+                )
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            `;
+
+            const productValues = [
+                id, // link with order
+                goods_description || null,
+                hazardous || 0,
+                date_received || null,
+                package_type || null,
+                total_packages || 0,
+                total_cbm || null,
+                total_weight || 0,
+                finalWarehouseOrderId, // warehouse_ref
+                dispatch_date || null,
+                supplier_address || null,
+                warehouse_collect || null,
+                costs_to_collect || null,
+                added_by || 1,
+                warehouse_cost || null
+            ];
+
+            con.query(productSql, productValues, (err) => {
+                if (err) {
+                    console.error("Product insert error:", err);
+                }
+            });
+
+            return res.status(200).json({
+                success: true,
+                message: "Supplier warehouse order created",
+                id,
+                warehouse_order_id: finalWarehouseOrderId,
+                warehouse_reference: finalWarehouseOrderId
+            });
         });
 
-        return res.status(200).json({
-            success: true,
-            message: "Supplier warehouse order created",
-            id
+    } catch (error) {
+        console.error("createOrderAndWarehouse error:", error);
+        return res.status(500).json({
+            success: false,
+            message: "Failed to create supplier warehouse order",
+            error: error.message
         });
-    });
+    }
 };
 
 // const updateOrderAndWarehouse = (req, res) => {
@@ -2569,6 +2852,20 @@ const GetSupplierCreatedWarehouseOrders = async (req, res) => {
         if (supplier_id) {
             whereClause += ` AND s.supplier_id = ?`;
             queryParams.push(supplier_id);
+
+            // Check if supplier has assigned warehouses in tbl_supplier_facilities
+            const assignedWarehouses = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'warehouse'",
+                    [supplier_id],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+
+            if (assignedWarehouses.length > 0) {
+                whereClause += ` AND s.warehouse_id IN (?)`;
+                queryParams.push(assignedWarehouses);
+            }
         }
 
         // =========================================================
@@ -3059,6 +3356,67 @@ const GetSupplierCreatedWarehouseOrders = async (req, res) => {
         }
 
         // =========================================================
+        // FETCH BARCODE STATUS
+        // =========================================================
+
+        let generatedOrderIds = new Set();
+
+        if (ids.length > 0) {
+            const whRefs = [];
+            rows.forEach(r => {
+                if (r.warehouse_order_id && String(r.warehouse_order_id).trim() && String(r.warehouse_order_id).trim() !== 'null') {
+                    whRefs.push(String(r.warehouse_order_id).trim());
+                }
+                if (r.order_number && String(r.order_number).trim() && String(r.order_number).trim() !== 'null') {
+                    whRefs.push(String(r.order_number).trim());
+                }
+            });
+            const orderIds = rows.map(r => r.order_id).filter(id => id && id > 0);
+            const adminWaoIds = rows.map(r => r.admin_warehouseOrder_id).filter(id => id && id > 0);
+
+            try {
+                const boxQuery = `
+                    SELECT DISTINCT supplier_warehouse_order_id, warehouse_order_number, order_id, warehouse_assign_order_id
+                    FROM warehouse_package_boxes
+                    WHERE (supplier_warehouse_order_id IN (?) AND ? > 0)
+                       OR (warehouse_assign_order_id IN (?) AND ? > 0)
+                       OR (order_id IN (?) AND ? > 0)
+                       OR (warehouse_order_number IN (?) AND ? > 0)
+                `;
+
+                const boxRows = await new Promise((resolve, reject) => {
+                    con.query(
+                        boxQuery,
+                        [
+                            ids, ids.length,
+                            adminWaoIds.length ? adminWaoIds : [0], adminWaoIds.length,
+                            orderIds.length ? orderIds : [0], orderIds.length,
+                            whRefs.length ? whRefs : ['__NONE__'], whRefs.length
+                        ],
+                        (err, bRows) => (err ? reject(err) : resolve(bRows || []))
+                    );
+                });
+
+                boxRows.forEach(b => {
+                    rows.forEach(r => {
+                        const matchesId = b.supplier_warehouse_order_id && b.supplier_warehouse_order_id === r.id;
+                        const matchesWao = r.admin_warehouseOrder_id && b.warehouse_assign_order_id && b.warehouse_assign_order_id === r.admin_warehouseOrder_id;
+                        const matchesOrder = r.order_id && r.order_id > 0 && b.order_id && b.order_id === r.order_id;
+                        const matchesRef = b.warehouse_order_number && (
+                            (r.warehouse_order_id && b.warehouse_order_number === r.warehouse_order_id) ||
+                            (r.order_number && b.warehouse_order_number === r.order_number)
+                        );
+                        if (matchesId || matchesWao || matchesOrder || matchesRef) {
+                            generatedOrderIds.add(r.id);
+                        }
+                    });
+                });
+            } catch (bErr) {
+                console.error("Error fetching barcode status in GetSupplierCreatedWarehouseOrders:", bErr.message);
+            }
+        }
+
+        // =========================================================
         // FINAL RESPONSE
         // =========================================================
 
@@ -3227,7 +3585,12 @@ const GetSupplierCreatedWarehouseOrders = async (req, res) => {
                 row.move_to_adminWarhouse,
 
             files:
-                fileMap.get(row.id) || []
+                fileMap.get(row.id) || [],
+
+            barcode_status:
+                generatedOrderIds.has(row.id)
+                    ? "generated"
+                    : "not_generated"
 
         }));
 
@@ -3745,15 +4108,28 @@ const getSupplierWarehouseProducts = async (req, res) => {
 const getSupplierWarehouses = async (req, res) => {
     try {
 
-        const { supplier_id } = req.query;
+        const suppId = req.query.supplier_id || req.body.supplier_id || (req.user && req.user.id);
 
         let whereClause = `WHERE 1=1`;
         let queryParams = [];
 
-        //  Supplier filter
-        if (supplier_id) {
-            whereClause += ` AND w.supplier_id = ?`;
-            queryParams.push(supplier_id);
+        // Supplier filter: Check if supplier has assigned warehouses in tbl_supplier_facilities
+        if (suppId) {
+            const assignedWh = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'warehouse'",
+                    [suppId],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+
+            if (assignedWh.length > 0) {
+                whereClause += ` AND w.id IN (?)`;
+                queryParams.push(assignedWh);
+            } else {
+                whereClause += ` AND (w.supplier_id = ? OR w.supplier_id IS NULL)`;
+                queryParams.push(suppId);
+            }
         }
 
         // MAIN QUERY (NO PAGINATION)
@@ -3967,9 +4343,10 @@ const addCustomsClearingAgent = (req, res) => {
     }
 };
 
-const getCustomsClearingAgents = (req, res) => {
+const getCustomsClearingAgents = async (req, res) => {
     try {
-        let { search, page, limit } = req.body;
+        let { search, page, limit, supplier_id } = { ...req.query, ...req.body };
+        const suppId = supplier_id || (req.user && req.user.id);
 
         page = page ? parseInt(page) : 1;
         limit = limit ? parseInt(limit) : 10;
@@ -3977,6 +4354,20 @@ const getCustomsClearingAgents = (req, res) => {
 
         let whereCondition = `WHERE cca.is_deleted = 0`;
         let searchParams = [];
+
+        if (suppId) {
+            const assignedIds = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'customs_agent'",
+                    [suppId],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+            if (assignedIds.length > 0) {
+                whereCondition += ` AND cca.id IN (?)`;
+                searchParams.push(assignedIds);
+            }
+        }
 
         if (search) {
             whereCondition += `
@@ -4279,9 +4670,10 @@ const addFreightForwarder = (req, res) => {
     }
 };
 
-const getFreightForwarders = (req, res) => {
+const getFreightForwarders = async (req, res) => {
     try {
-        let { search, page, limit } = req.body;
+        let { search, page, limit, supplier_id } = { ...req.query, ...req.body };
+        const suppId = supplier_id || (req.user && req.user.id);
 
         page = page ? parseInt(page) : 1;
         limit = limit ? parseInt(limit) : 10;
@@ -4289,6 +4681,20 @@ const getFreightForwarders = (req, res) => {
 
         let whereCond = `WHERE ff.is_deleted = 0`;
         let params = [];
+
+        if (suppId) {
+            const assignedIds = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'freight_forwarder'",
+                    [suppId],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+            if (assignedIds.length > 0) {
+                whereCond += ` AND ff.id IN (?)`;
+                params.push(assignedIds);
+            }
+        }
 
         if (search) {
             whereCond += `
@@ -4562,9 +4968,10 @@ const addGroupageHandler = (req, res) => {
     }
 };
 
-const getGroupageHandlers = (req, res) => {
+const getGroupageHandlers = async (req, res) => {
     try {
-        let { search, page, limit } = req.body;
+        let { search, page, limit, supplier_id } = { ...req.query, ...req.body };
+        const suppId = supplier_id || (req.user && req.user.id);
 
         page = page ? parseInt(page) : 1;
         limit = limit ? parseInt(limit) : 10;
@@ -4572,6 +4979,20 @@ const getGroupageHandlers = (req, res) => {
 
         let whereCond = `WHERE gh.is_deleted = 0`;
         let params = [];
+
+        if (suppId) {
+            const assignedIds = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'groupage_handler'",
+                    [suppId],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+            if (assignedIds.length > 0) {
+                whereCond += ` AND gh.id IN (?)`;
+                params.push(assignedIds);
+            }
+        }
 
         if (search) {
             whereCond += `
@@ -4850,9 +5271,10 @@ const addTransporter = (req, res) => {
     }
 };
 
-const getTransporters = (req, res) => {
+const getTransporters = async (req, res) => {
     try {
-        let { search, page, limit } = req.body;
+        let { search, page, limit, supplier_id } = { ...req.query, ...req.body };
+        const suppId = supplier_id || (req.user && req.user.id);
 
         page = page ? parseInt(page) : 1;
         limit = limit ? parseInt(limit) : 10;
@@ -4860,6 +5282,20 @@ const getTransporters = (req, res) => {
 
         let whereCond = `WHERE t.is_deleted = 0`;
         let params = [];
+
+        if (suppId) {
+            const assignedIds = await new Promise((resolve) => {
+                con.query(
+                    "SELECT facility_id FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = 'transporter'",
+                    [suppId],
+                    (err, rows) => resolve(rows ? rows.map(r => r.facility_id) : [])
+                );
+            });
+            if (assignedIds.length > 0) {
+                whereCond += ` AND t.id IN (?)`;
+                params.push(assignedIds);
+            }
+        }
 
         if (search) {
             whereCond += `
@@ -5067,6 +5503,354 @@ const deleteTransporter = (req, res) => {
 
     } catch (err) {
         res.status(500).json({ success: false, message: err.message });
+    }
+};
+
+// ==================================== Supplier Facility Access Management ====================================== //
+
+/**
+ * Get all available facilities grouped by category (for Admin to populate selection options)
+ * GET /getAllFacilitiesForAssignment OR POST /getAllFacilitiesForAssignment
+ */
+const getAllFacilitiesForAssignment = async (req, res) => {
+    try {
+        const [warehouses, customsAgents, freightForwarders, groupageHandlers, transporters] = await Promise.all([
+            new Promise((resolve) => {
+                con.query(
+                    `SELECT w.id, w.warehouse_name as name, w.warehouse_number, w.town, w.country, c.name as country_name 
+                     FROM warehouse_tbl w 
+                     LEFT JOIN countries c ON c.id = w.country 
+                     WHERE w.warehouse_name IS NOT NULL AND w.warehouse_name != '' 
+                     ORDER BY w.warehouse_name ASC`,
+                    (err, rows) => resolve(rows || [])
+                );
+            }),
+            new Promise((resolve) => {
+                con.query(
+                    `SELECT cca.id, cca.name, cca.contact_person, cca.email, cca.phone, cca.country_id, c.name as country_name 
+                     FROM tbl_customs_clearing_agents cca 
+                     LEFT JOIN countries c ON c.id = cca.country_id 
+                     WHERE cca.is_deleted = 0 
+                     ORDER BY cca.name ASC`,
+                    (err, rows) => resolve(rows || [])
+                );
+            }),
+            new Promise((resolve) => {
+                con.query(
+                    `SELECT ff.id, ff.name, ff.contact_person, ff.email, ff.phone, ff.country_id, c.name as country_name 
+                     FROM tbl_freight_forwarders ff 
+                     LEFT JOIN countries c ON c.id = ff.country_id 
+                     WHERE ff.is_deleted = 0 
+                     ORDER BY ff.name ASC`,
+                    (err, rows) => resolve(rows || [])
+                );
+            }),
+            new Promise((resolve) => {
+                con.query(
+                    `SELECT gh.id, gh.name, gh.contact_person, gh.email, gh.phone, gh.country_id, c.name as country_name 
+                     FROM tbl_groupage_handlers gh 
+                     LEFT JOIN countries c ON c.id = gh.country_id 
+                     WHERE gh.is_deleted = 0 
+                     ORDER BY gh.name ASC`,
+                    (err, rows) => resolve(rows || [])
+                );
+            }),
+            new Promise((resolve) => {
+                con.query(
+                    `SELECT t.id, t.name, t.contact_person, t.email, t.phone, t.country_id, c.name as country_name 
+                     FROM tbl_transporters t 
+                     LEFT JOIN countries c ON c.id = t.country_id 
+                     WHERE t.is_deleted = 0 
+                     ORDER BY t.name ASC`,
+                    (err, rows) => resolve(rows || [])
+                );
+            })
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            facilities: {
+                warehouses,
+                customs_agents: customsAgents,
+                freight_forwarders: freightForwarders,
+                groupage_handlers: groupageHandlers,
+                transporters
+            }
+        });
+    } catch (err) {
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch facilities for assignment",
+            error: err.message
+        });
+    }
+};
+
+/**
+ * Get facilities assigned to a specific supplier
+ * POST /getSupplierAssignedFacilities OR GET /getSupplierAssignedFacilities
+ */
+const getSupplierAssignedFacilities = async (req, res) => {
+    try {
+        const reqData = { ...req.query, ...req.body, ...req.params };
+        const supplierId = parseInt(reqData.supplier_id || reqData.id, 10);
+
+        if (!supplierId || isNaN(supplierId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_id is required"
+            });
+        }
+
+        const assignedRows = await new Promise((resolve, reject) => {
+            con.query(
+                `SELECT id, supplier_id, facility_type, facility_id, created_at 
+                 FROM tbl_supplier_facilities 
+                 WHERE supplier_id = ? 
+                 ORDER BY facility_type ASC, facility_id ASC`,
+                [supplierId],
+                (err, rows) => (err ? reject(err) : resolve(rows || []))
+            );
+        });
+
+        const assignedIds = {
+            warehouses: [],
+            customs_agents: [],
+            freight_forwarders: [],
+            groupage_handlers: [],
+            transporters: []
+        };
+
+        assignedRows.forEach(r => {
+            if (r.facility_type === 'warehouse') assignedIds.warehouses.push(r.facility_id);
+            else if (r.facility_type === 'customs_agent') assignedIds.customs_agents.push(r.facility_id);
+            else if (r.facility_type === 'freight_forwarder') assignedIds.freight_forwarders.push(r.facility_id);
+            else if (r.facility_type === 'groupage_handler') assignedIds.groupage_handlers.push(r.facility_id);
+            else if (r.facility_type === 'transporter') assignedIds.transporters.push(r.facility_id);
+        });
+
+        // Fetch detailed objects for assigned facilities
+        const [warehouses, customsAgents, freightForwarders, groupageHandlers, transporters] = await Promise.all([
+            assignedIds.warehouses.length > 0 ? new Promise(res => {
+                con.query(
+                    `SELECT w.id, w.warehouse_name as name, w.warehouse_number, w.town, w.country, c.name as country_name 
+                     FROM warehouse_tbl w 
+                     LEFT JOIN countries c ON c.id = w.country 
+                     WHERE w.id IN (?) 
+                     ORDER BY w.warehouse_name ASC`,
+                    [assignedIds.warehouses],
+                    (e, r) => res(r || [])
+                );
+            }) : Promise.resolve([]),
+
+            assignedIds.customs_agents.length > 0 ? new Promise(res => {
+                con.query(
+                    `SELECT cca.id, cca.name, cca.contact_person, cca.email, cca.phone, c.name as country_name 
+                     FROM tbl_customs_clearing_agents cca 
+                     LEFT JOIN countries c ON c.id = cca.country_id 
+                     WHERE cca.id IN (?) AND cca.is_deleted = 0 
+                     ORDER BY cca.name ASC`,
+                    [assignedIds.customs_agents],
+                    (e, r) => res(r || [])
+                );
+            }) : Promise.resolve([]),
+
+            assignedIds.freight_forwarders.length > 0 ? new Promise(res => {
+                con.query(
+                    `SELECT ff.id, ff.name, ff.contact_person, ff.email, ff.phone, c.name as country_name 
+                     FROM tbl_freight_forwarders ff 
+                     LEFT JOIN countries c ON c.id = ff.country_id 
+                     WHERE ff.id IN (?) AND ff.is_deleted = 0 
+                     ORDER BY ff.name ASC`,
+                    [assignedIds.freight_forwarders],
+                    (e, r) => res(r || [])
+                );
+            }) : Promise.resolve([]),
+
+            assignedIds.groupage_handlers.length > 0 ? new Promise(res => {
+                con.query(
+                    `SELECT gh.id, gh.name, gh.contact_person, gh.email, gh.phone, c.name as country_name 
+                     FROM tbl_groupage_handlers gh 
+                     LEFT JOIN countries c ON c.id = gh.country_id 
+                     WHERE gh.id IN (?) AND gh.is_deleted = 0 
+                     ORDER BY gh.name ASC`,
+                    [assignedIds.groupage_handlers],
+                    (e, r) => res(r || [])
+                );
+            }) : Promise.resolve([]),
+
+            assignedIds.transporters.length > 0 ? new Promise(res => {
+                con.query(
+                    `SELECT t.id, t.name, t.contact_person, t.email, t.phone, c.name as country_name 
+                     FROM tbl_transporters t 
+                     LEFT JOIN countries c ON c.id = t.country_id 
+                     WHERE t.id IN (?) AND t.is_deleted = 0 
+                     ORDER BY t.name ASC`,
+                    [assignedIds.transporters],
+                    (e, r) => res(r || [])
+                );
+            }) : Promise.resolve([])
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            supplier_id: supplierId,
+            assigned_ids: assignedIds,
+            facilities: {
+                warehouses,
+                customs_agents: customsAgents,
+                freight_forwarders: freightForwarders,
+                groupage_handlers: groupageHandlers,
+                transporters
+            }
+        });
+    } catch (err) {
+        return res.status(500).json({
+            success: false,
+            message: "Failed to fetch assigned facilities",
+            error: err.message
+        });
+    }
+};
+
+/**
+ * Assign / Update facilities for a supplier
+ * POST /assignSupplierFacilities
+ */
+const assignSupplierFacilities = async (req, res) => {
+    try {
+        const {
+            supplier_id,
+            warehouses,
+            warehouse_ids,
+            customs_agents,
+            customs_agent_ids,
+            freight_forwarders,
+            freight_forwarder_ids,
+            groupage_handlers,
+            groupage_handler_ids,
+            transporters,
+            transporter_ids,
+            facility_type,
+            facility_ids
+        } = req.body;
+
+        const supplierId = parseInt(supplier_id, 10);
+        if (!supplierId || isNaN(supplierId)) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_id is required"
+            });
+        }
+
+        // Verify supplier exists
+        const supplierExists = await new Promise((resolve) => {
+            con.query("SELECT id FROM tbl_suppliers WHERE id = ? AND is_deleted = 0 LIMIT 1", [supplierId], (err, rows) => resolve(rows && rows.length > 0));
+        });
+
+        if (!supplierExists) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier not found"
+            });
+        }
+
+        const parseIdList = (input) => {
+            if (!input) return [];
+            if (Array.isArray(input)) return input.map(x => parseInt(x, 10)).filter(x => !isNaN(x) && x > 0);
+            if (typeof input === 'string') return input.split(',').map(x => parseInt(x.trim(), 10)).filter(x => !isNaN(x) && x > 0);
+            const num = parseInt(input, 10);
+            return (!isNaN(num) && num > 0) ? [num] : [];
+        };
+
+        // If updating a single facility_type specifically:
+        if (facility_type) {
+            const validTypes = ['warehouse', 'customs_agent', 'freight_forwarder', 'groupage_handler', 'transporter'];
+            if (!validTypes.includes(facility_type)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "facility_type must be warehouse, customs_agent, freight_forwarder, groupage_handler, or transporter"
+                });
+            }
+
+            const idsToAssign = parseIdList(facility_ids);
+
+            await new Promise((resolve, reject) => {
+                con.query(
+                    "DELETE FROM tbl_supplier_facilities WHERE supplier_id = ? AND facility_type = ?",
+                    [supplierId, facility_type],
+                    (err) => (err ? reject(err) : resolve())
+                );
+            });
+
+            if (idsToAssign.length > 0) {
+                const insertValues = idsToAssign.map(fid => [supplierId, facility_type, fid]);
+                await new Promise((resolve, reject) => {
+                    con.query(
+                        "INSERT INTO tbl_supplier_facilities (supplier_id, facility_type, facility_id) VALUES ?",
+                        [insertValues],
+                        (err) => (err ? reject(err) : resolve())
+                    );
+                });
+            }
+
+            return res.status(200).json({
+                success: true,
+                message: `Facilities for ${facility_type} updated successfully`,
+                supplier_id: supplierId,
+                facility_type: facility_type,
+                assigned_count: idsToAssign.length
+            });
+        }
+
+        // Full update across all 5 facility types:
+        const whList = parseIdList(warehouses || warehouse_ids);
+        const ccaList = parseIdList(customs_agents || customs_agent_ids);
+        const ffList = parseIdList(freight_forwarders || freight_forwarder_ids);
+        const ghList = parseIdList(groupage_handlers || groupage_handler_ids);
+        const tList = parseIdList(transporters || transporter_ids);
+
+        // Delete existing mappings
+        await new Promise((resolve, reject) => {
+            con.query("DELETE FROM tbl_supplier_facilities WHERE supplier_id = ?", [supplierId], (err) => (err ? reject(err) : resolve()));
+        });
+
+        const insertValues = [];
+        whList.forEach(id => insertValues.push([supplierId, 'warehouse', id]));
+        ccaList.forEach(id => insertValues.push([supplierId, 'customs_agent', id]));
+        ffList.forEach(id => insertValues.push([supplierId, 'freight_forwarder', id]));
+        ghList.forEach(id => insertValues.push([supplierId, 'groupage_handler', id]));
+        tList.forEach(id => insertValues.push([supplierId, 'transporter', id]));
+
+        if (insertValues.length > 0) {
+            await new Promise((resolve, reject) => {
+                con.query(
+                    "INSERT INTO tbl_supplier_facilities (supplier_id, facility_type, facility_id) VALUES ?",
+                    [insertValues],
+                    (err) => (err ? reject(err) : resolve())
+                );
+            });
+        }
+
+        return res.status(200).json({
+            success: true,
+            message: "Supplier facility rights updated successfully",
+            supplier_id: supplierId,
+            assigned_counts: {
+                warehouses: whList.length,
+                customs_agents: ccaList.length,
+                freight_forwarders: ffList.length,
+                groupage_handlers: ghList.length,
+                transporters: tList.length,
+                total: insertValues.length
+            }
+        });
+    } catch (err) {
+        return res.status(500).json({
+            success: false,
+            message: "Failed to assign supplier facilities",
+            error: err.message
+        });
     }
 };
 
@@ -8502,6 +9286,502 @@ const AllWarehouseBatchNumbers = async (req, res) => {
     }
 };
 
+// =========================================================================
+// Supplier Companies Management (Entities linked to tbl_suppliers)
+// =========================================================================
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const parsePositiveInt = (val) => {
+    const num = Number(val);
+    return Number.isInteger(num) && num > 0 ? num : null;
+};
+
+/**
+ * Get active Supplier Companies for dropdowns (id & company_name)
+ * GET /api/getSupplierCompanyList
+ */
+const getSupplierCompanyList = async (req, res) => {
+    try {
+        const data = await queryAsync(
+            `SELECT
+                sc.id,
+                sc.company_name,
+                sc.email,
+                sc.country,
+                c.name AS country_name,
+                sc.country_code,
+                sc.phone_no,
+                sc.address,
+                sc.country_based,
+                sc.service_type
+             FROM tbl_supplier_company sc
+             LEFT JOIN countries c ON c.id = sc.country
+             WHERE sc.is_deleted = 0 AND sc.status = 1
+             ORDER BY sc.company_name ASC`
+        );
+
+        return res.status(200).json({
+            success: true,
+            data
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Add a new Supplier Company
+ * POST /api/addSupplierCompany
+ */
+const addSupplierCompany = async (req, res) => {
+    try {
+        const {
+            company_name,
+            email,
+            country,
+            country_code,
+            phone_no,
+            address,
+            country_based,
+            service_type,
+            registration_no,
+            tax_vat_no,
+            status = 1
+        } = req.body;
+
+        if (!company_name || !String(company_name).trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "company_name is required"
+            });
+        }
+
+        const trimmedName = String(company_name).trim();
+        const trimmedEmail = email ? String(email).trim() : null;
+
+        if (trimmedEmail && !EMAIL_REGEX.test(trimmedEmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid email format"
+            });
+        }
+
+        const existingCompany = await queryAsync(
+            `SELECT id FROM tbl_supplier_company WHERE LOWER(company_name) = LOWER(?) AND is_deleted = 0 LIMIT 1`,
+            [trimmedName]
+        );
+        if (existingCompany.length > 0) {
+            return res.status(409).json({
+                success: false,
+                message: "Supplier company already exists!"
+            });
+        }
+
+        const result = await queryAsync(
+            `INSERT INTO tbl_supplier_company
+                (company_name, email, country, country_code, phone_no, address, country_based, service_type, registration_no, tax_vat_no, status)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+                trimmedName,
+                trimmedEmail,
+                parsePositiveInt(country),
+                country_code || null,
+                phone_no || null,
+                address || null,
+                country_based || null,
+                service_type || null,
+                registration_no || null,
+                tax_vat_no || null,
+                status !== undefined ? Number(status) : 1
+            ]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Supplier company added successfully",
+            supplier_company_id: result.insertId
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Get paginated Supplier Companies list with search & linked supplier users count
+ * POST /api/getSupplierCompanies
+ */
+const getSupplierCompanies = async (req, res) => {
+    try {
+        const {
+            search: rawSearch,
+            status,
+            page: rawPage = 1,
+            limit: rawLimit = 10
+        } = req.body;
+
+        const search = rawSearch ? String(rawSearch).trim() : "";
+        const page = parsePositiveInt(rawPage) || 1;
+        const limit = parsePositiveInt(rawLimit) || 10;
+        const offset = (page - 1) * limit;
+
+        let whereClause = `WHERE sc.is_deleted = 0`;
+        const params = [];
+
+        if (status !== undefined && status !== "") {
+            whereClause += ` AND sc.status = ?`;
+            params.push(Number(status));
+        }
+
+        if (search) {
+            whereClause += ` AND (
+                sc.company_name LIKE ?
+                OR sc.email LIKE ?
+                OR sc.phone_no LIKE ?
+                OR sc.service_type LIKE ?
+                OR sc.country_based LIKE ?
+                OR c.name LIKE ?
+            )`;
+            const likeVal = `%${search}%`;
+            params.push(likeVal, likeVal, likeVal, likeVal, likeVal, likeVal);
+        }
+
+        const baseFrom = `
+            FROM tbl_supplier_company sc
+            LEFT JOIN countries c ON c.id = sc.country
+            ${whereClause}
+        `;
+
+        const countRows = await queryAsync(`SELECT COUNT(*) AS total ${baseFrom}`, params);
+        const total = countRows[0] ? countRows[0].total : 0;
+
+        const data = await queryAsync(
+            `SELECT
+                sc.id,
+                sc.company_name,
+                sc.email,
+                sc.country,
+                c.name AS country_name,
+                sc.country_code,
+                sc.phone_no,
+                sc.address,
+                sc.country_based,
+                sc.service_type,
+                sc.registration_no,
+                sc.tax_vat_no,
+                sc.status,
+                sc.created_at,
+                sc.updated_at,
+                (SELECT COUNT(*) FROM tbl_suppliers s WHERE s.supplier_company_id = sc.id AND s.is_deleted = 0) AS total_users
+            ${baseFrom}
+            ORDER BY sc.created_at DESC
+            LIMIT ? OFFSET ?`,
+            [...params, limit, offset]
+        );
+
+        return res.status(200).json({
+            success: true,
+            data,
+            total,
+            page,
+            limit
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Get a single Supplier Company by ID with its linked supplier users (tbl_suppliers)
+ * POST /api/getSupplierCompanyById
+ */
+const getSupplierCompanyById = async (req, res) => {
+    try {
+        const companyId = parsePositiveInt(req.body.supplier_company_id);
+        if (!companyId) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_company_id is required"
+            });
+        }
+
+        const rows = await queryAsync(
+            `SELECT sc.*, c.name AS country_name
+             FROM tbl_supplier_company sc
+             LEFT JOIN countries c ON c.id = sc.country
+             WHERE sc.id = ? AND sc.is_deleted = 0
+             LIMIT 1`,
+            [companyId]
+        );
+
+        if (!rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier company not found"
+            });
+        }
+
+        const users = await queryAsync(
+            `SELECT
+                s.id,
+                s.supplier_company_id,
+                s.name,
+                s.email,
+                s.country,
+                c.name AS country_name,
+                s.country_code,
+                s.phone_no,
+                s.user_type,
+                s.profile,
+                s.created_at
+             FROM tbl_suppliers s
+             LEFT JOIN countries c ON c.id = s.country
+             WHERE s.supplier_company_id = ? AND s.is_deleted = 0
+             ORDER BY s.created_at DESC`,
+            [companyId]
+        );
+
+        return res.status(200).json({
+            success: true,
+            data: {
+                ...rows[0],
+                users
+            }
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Update a Supplier Company and sync company_name to linked tbl_suppliers rows
+ * POST /api/updateSupplierCompany
+ */
+const updateSupplierCompany = async (req, res) => {
+    try {
+        const {
+            supplier_company_id,
+            company_name,
+            email,
+            country,
+            country_code,
+            phone_no,
+            address,
+            country_based,
+            service_type,
+            registration_no,
+            tax_vat_no,
+            status
+        } = req.body;
+
+        const targetId = parsePositiveInt(supplier_company_id);
+        if (!targetId) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_company_id is required"
+            });
+        }
+
+        if (!company_name || !String(company_name).trim()) {
+            return res.status(400).json({
+                success: false,
+                message: "company_name is required"
+            });
+        }
+
+        const trimmedName = String(company_name).trim();
+        const trimmedEmail = email ? String(email).trim() : null;
+
+        if (trimmedEmail && !EMAIL_REGEX.test(trimmedEmail)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid email format"
+            });
+        }
+
+        const existing = await queryAsync(
+            `SELECT id FROM tbl_supplier_company WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+            [targetId]
+        );
+        if (!existing.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier company not found"
+            });
+        }
+
+        const duplicate = await queryAsync(
+            `SELECT id FROM tbl_supplier_company WHERE LOWER(company_name) = LOWER(?) AND id <> ? AND is_deleted = 0 LIMIT 1`,
+            [trimmedName, targetId]
+        );
+        if (duplicate.length > 0) {
+            return res.status(409).json({
+                success: false,
+                message: "Another supplier company with this name already exists!"
+            });
+        }
+
+        let updateSql = `
+            UPDATE tbl_supplier_company SET
+                company_name = ?,
+                email = ?,
+                country = ?,
+                country_code = ?,
+                phone_no = ?,
+                address = ?,
+                country_based = ?,
+                service_type = ?,
+                registration_no = ?,
+                tax_vat_no = ?
+        `;
+        const params = [
+            trimmedName,
+            trimmedEmail,
+            parsePositiveInt(country),
+            country_code ?? null,
+            phone_no ?? null,
+            address ?? null,
+            country_based ?? null,
+            service_type ?? null,
+            registration_no ?? null,
+            tax_vat_no ?? null
+        ];
+
+        if (status !== undefined) {
+            updateSql += `, status = ?`;
+            params.push(Number(status));
+        }
+
+        updateSql += ` WHERE id = ? AND is_deleted = 0`;
+        params.push(targetId);
+
+        await queryAsync(updateSql, params);
+
+        // Keep linked tbl_suppliers.company_name in sync
+        await queryAsync(
+            `UPDATE tbl_suppliers SET company_name = ? WHERE supplier_company_id = ? AND is_deleted = 0`,
+            [trimmedName, targetId]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: "Supplier company updated successfully",
+            supplier_company_id: targetId
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Soft-delete a Supplier Company
+ * POST /api/deleteSupplierCompany
+ */
+const deleteSupplierCompany = async (req, res) => {
+    try {
+        const targetId = parsePositiveInt(req.body.supplier_company_id);
+        if (!targetId) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_company_id is required"
+            });
+        }
+
+        const rows = await queryAsync(
+            `SELECT id, is_deleted FROM tbl_supplier_company WHERE id = ? LIMIT 1`,
+            [targetId]
+        );
+        if (!rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier company not found"
+            });
+        }
+
+        if (rows[0].is_deleted === 1) {
+            return res.status(400).json({
+                success: false,
+                message: "Supplier company is already deleted"
+            });
+        }
+
+        await queryAsync(`UPDATE tbl_supplier_company SET is_deleted = 1 WHERE id = ?`, [targetId]);
+
+        return res.status(200).json({
+            success: true,
+            message: "Supplier company deleted successfully"
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
+/**
+ * Toggle active/inactive status of a Supplier Company
+ * POST /api/toggleSupplierCompanyStatus
+ */
+const toggleSupplierCompanyStatus = async (req, res) => {
+    try {
+        const targetId = parsePositiveInt(req.body.supplier_company_id);
+        if (!targetId) {
+            return res.status(400).json({
+                success: false,
+                message: "Valid supplier_company_id is required"
+            });
+        }
+
+        const rows = await queryAsync(
+            `SELECT id, status FROM tbl_supplier_company WHERE id = ? AND is_deleted = 0 LIMIT 1`,
+            [targetId]
+        );
+        if (!rows.length) {
+            return res.status(404).json({
+                success: false,
+                message: "Supplier company not found"
+            });
+        }
+
+        const newStatus = rows[0].status === 1 ? 0 : 1;
+
+        await queryAsync(
+            `UPDATE tbl_supplier_company SET status = ? WHERE id = ? AND is_deleted = 0`,
+            [newStatus, targetId]
+        );
+
+        return res.status(200).json({
+            success: true,
+            message: newStatus === 1
+                ? "Supplier company activated successfully"
+                : "Supplier company deactivated successfully",
+            supplier_company_id: targetId,
+            status: newStatus
+        });
+    } catch (error) {
+        return res.status(500).json({
+            success: false,
+            message: error.message
+        });
+    }
+};
+
 module.exports = {
     AddSupplier, SupplierList, getSupplierList, getWarehouseSupplierList, UpdateSupplier, GetSupplierByid, DeleteSupplier, GetSupplierFreights, LoginSupplier, AssignSuppliersToFreight,
     assignFreightToSupplier, getFreightsBySupplier, getAllAssignedFreightsForAdmin, updateSupplierStatusOfFreight, NewSupplierList, createOrderAndWarehouse, GetSupplierCreatedWarehouseOrders, getSupplierWarehouses,
@@ -8510,5 +9790,7 @@ module.exports = {
     deleteFreightForwarder, addGroupageHandler, getGroupageHandlers, getGroupageHandlerById, updateGroupageHandler, deleteGroupageHandler,
     addTransporter, getTransporters, getTransporterById, updateTransporter, deleteTransporter, GetSupplierProfile,
     UpdateSupplierProfile, GetNotificationSupplier, updateOrderAndWarehouse, AddTask, staffTaskList, supplierTaskList, adminTaskList, addSupplierWarehouseProduct,
-    updateSupplierWarehouseProduct, getSupplierWarehouseProducts, adminUpdateSupplierWarehouse, MoveSupplierWarehouseOrder, AllOrderNumbers, AllWarehouseBatchNumbers
+    updateSupplierWarehouseProduct, getSupplierWarehouseProducts, adminUpdateSupplierWarehouse, MoveSupplierWarehouseOrder, AllOrderNumbers, AllWarehouseBatchNumbers,
+    getAllFacilitiesForAssignment, getSupplierAssignedFacilities, assignSupplierFacilities,
+    getSupplierCompanyList, addSupplierCompany, getSupplierCompanies, getSupplierCompanyById, updateSupplierCompany, deleteSupplierCompany, toggleSupplierCompanyStatus
 }

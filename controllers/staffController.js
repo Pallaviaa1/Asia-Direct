@@ -4,6 +4,53 @@ const bcrypt = require('bcryptjs');
 const sendMail = require('../helpers/sendMail')
 const rendomString = require('randomstring');
 
+const SUB_MENU_GROUPS = {
+    Accounts: [
+        { name: 'Quotes', urls: ['/admin/quotes', '/admin/add-quote', '/admin/view-quote', '/admin/print-quote', '/admin/quote-track-status', '/admin/edit-quote', '/admin/copy-quote', '/admin/delete-quote', '/admin/quote-create-invoice', '/admin/quote-item'] },
+        { name: 'Invoices', urls: ['/admin/invoices', '/admin/add-invoice', '/admin/view-invoice', '/admin/print-invoice', '/admin/edit-invoice', '/admin/copy-invoice', '/admin/delete-invoice', '/admin/create-supplier-adjust'] },
+        { name: 'Invoice recon', urls: ['/admin/billing', '/admin/invoice-recon', '/admin/add-invoice-recon', '/admin/edit-invoice-recon', '/admin/delete-invoice-recon'] },
+        { name: 'Sage Customer Invoices', urls: ['/admin/sageinvoice', '/admin/upload-sageinvoice', '/admin/add-sageinvoice', '/admin/edit-sageinvoice', '/admin/delete-sageinvoice'] },
+        { name: 'Cashbook', urls: ['/admin/cashbook', '/admin/add-cashbook', '/admin/split-cashbook', '/admin/edit-cashbook', '/admin/copy-cashbook', '/admin/delete-cashbook', '/Admin/cashbook-receipt-report'.toLowerCase()] },
+        { name: 'Supplier Invoice', urls: ['/admin/supplier_invoice', '/admin/add-supplier-invoice', '/admin/view-supplier-invoice', '/admin/print-supplier-invoice', '/admin/edit-supplier-invoice', '/admin/copy-supplier-invoice', '/admin/delete-supplier-invoice', '/admin/supplier-invoice-adjust'] },
+    ],
+    Reports: [
+        { name: 'Customer', urls: ['/admin/customer-balance-report', '/admin/customer-statement-report', '/admin/customer-invoices-report', '/admin/customer-quotes-report', '/admin/quotes-by-customer-report', '/admin/quotes-by-rep-report', '/admin/customer-unallocated-report', '/admin/sage-invoice-report'] },
+        { name: 'Sales', urls: ['/admin/quote-report-item', '/admin/sales-by-customer-report', '/admin/sales-by-customer-summary-report', '/admin/sales-by-item-report', '/admin/sales-by-sales-rep-report'] },
+        { name: 'Shipments', urls: ['/admin/freight-report', '/admin/freight-by-admin-customer-report', '/admin/freight-by-admin-item-report', '/admin/freight-by-admin-sales-rep-report', '/admin/freight-orders-report', '/admin/freight-orders-customer-report', '/admin/freight-orders-item-report', '/admin/freight-orders-sales-rep-report', '/admin/shipments-report'] },
+        { name: 'Supplier', urls: ['/admin/supplier-balance-report', '/admin/supplier-invoice-report'] },
+        { name: 'Warehouse', urls: ['/admin/warehouse-days-outstanding-report', '/admin/supplier-warehouse-days-outstanding-report'] },
+    ],
+    'Facilities Management': [
+        { name: 'Warehouse', urls: ['/admin/facilities-warehouse', '/admin/add-facilities-warehouse', '/admin/edit-facilities-warehouse', '/admin/delete-facilities-warehouse'] },
+        { name: 'Customs Clearing Agent', urls: ['/admin/customesclearingagent', '/admin/add-customs-clearing-agent', '/admin/edit-customs-clearing-agent', '/admin/delete-customs-clearing-agent'] },
+        { name: 'Freight Forwarder', urls: ['/admin/freightforwarder', '/admin/add-freight-forwarder', '/admin/edit-freight-forwarder', '/admin/delete-freight-forwarder'] },
+        { name: 'Groupage Handler', urls: ['/admin/groupagewarehouse', '/admin/add-groupage-handler', '/admin/edit-groupage-handler', '/admin/delete-groupage-handler'] },
+        { name: 'Road Transport', urls: ['/admin/roadtransporter', '/admin/add-road-transport', '/admin/edit-road-transport', '/admin/delete-road-transport'] },
+        { name: 'Supplier Companies', urls: ['/admin/supplier-companies', '/admin/add-supplier-company', '/admin/edit-supplier-company', '/admin/delete-supplier-company'] },
+    ],
+};
+
+function attachSubMenus(menu, includeChecked = false) {
+    const groups = SUB_MENU_GROUPS[menu.menu_name];
+    if (!groups) return menu;
+
+    const routes = menu.menu_Routes || [];
+    menu.sub_menus = groups.map((g) => {
+        const groupRoutes = routes.filter((r) => g.urls.includes(String(r.route_url || '').trim().toLowerCase()));
+        const sub = {
+            sub_menu_name: g.name,
+            menu_Routes: groupRoutes,
+        };
+        if (includeChecked) {
+            const total = groupRoutes.length;
+            const checked = groupRoutes.filter((r) => r.is_checked === 1).length;
+            sub.is_checked = total > 0 && checked === total ? 1 : 0;
+        }
+        return sub;
+    });
+    return menu;
+}
+
 async function hashPassword(password) {
     return await bcrypt.hash(password, 10);
 }
@@ -556,7 +603,8 @@ const getStaffPermissionsById = async (req, res) => {
                         LEFT JOIN 
                             tbl_menu_routes r 
                         ON 
-                            m.id = r.menu_id`;
+                            m.id = r.menu_id
+                        ORDER BY m.id ASC, r.id ASC`;
 
                     con.query(selectQuery1, (err, newdata) => {
                         if (err) {
@@ -581,19 +629,23 @@ const getStaffPermissionsById = async (req, res) => {
                             };
                         }
 
-                        groupedMenus[route.id].menu_Routes.push({
-                            id: route.route_id,
-                            route_url: route.route_url,
-                            name: route.route_name,
-                            created: route.created,
-                            is_checked: staff_permissions.includes(route.route_id.toString()) ? 1 : 0
-                        });
+                        if (route.route_id !== null && route.route_id !== undefined) {
+                            groupedMenus[route.id].menu_Routes.push({
+                                id: route.route_id,
+                                route_url: route.route_url,
+                                name: route.route_name,
+                                created: route.created,
+                                is_checked: staff_permissions.includes(String(route.route_id)) ? 1 : 0
+                            });
+                        }
                     });
 
                     Object.values(groupedMenus).forEach(menu => {
                         const totalRoutes = menu.menu_Routes.length;
+                        if (totalRoutes === 0) return;
                         const checkedRoutes = menu.menu_Routes.filter(route => route.is_checked === 1).length;
-                        menu.is_checked = checkedRoutes === totalRoutes && totalRoutes > 0 ? 1 : 0;
+                        menu.is_checked = checkedRoutes === totalRoutes ? 1 : 0;
+                        attachSubMenus(menu, true);
                         permissionsData.push(menu);
                     });
 
@@ -655,7 +707,6 @@ const CheckPermission = async (req, res) => {
                     message: "Staff member not found"
                 });
             }
-            // console.log(data);
 
             const staff_permissions = data[0].staff_permissions
                 ? data[0].staff_permissions.split(',').map(role => role.trim())
@@ -672,7 +723,6 @@ const CheckPermission = async (req, res) => {
                         error: err.message
                     });
                 }
-                // console.log(routeData);
 
                 if (routeData.length === 0) {
                     return res.status(400).send({
@@ -682,7 +732,6 @@ const CheckPermission = async (req, res) => {
                 }
 
                 const routeId = routeData[0].id.toString();
-                // console.log(staff_permissions);
 
                 if (staff_permissions.includes(routeId)) {
                     return res.status(200).send({
@@ -822,14 +871,14 @@ const ChangeStatus = async (req, res) => {
 
 const GetAllPermissions = async (req, res) => {
     try {
-        con.query(`SELECT * FROM tbl_menus`, async (err, menus) => {
+        con.query(`SELECT * FROM tbl_menus ORDER BY id ASC`, async (err, menus) => {
             if (err) throw err;
 
             if (menus.length > 0) {
                 // Fetch routes for each menu item
                 const menuPromises = menus.map(menu => {
                     return new Promise((resolve, reject) => {
-                        con.query(`SELECT * FROM tbl_menu_routes WHERE menu_id=?`, [menu.id], (err, routes) => {
+                        con.query(`SELECT * FROM tbl_menu_routes WHERE menu_id=? ORDER BY id ASC`, [menu.id], (err, routes) => {
                             if (err) return reject(err);
                             menu.menu_Routes = routes; // Attach routes to the menu item
                             resolve(menu);
@@ -838,7 +887,9 @@ const GetAllPermissions = async (req, res) => {
                 });
 
                 // Wait for all queries to finish
-                const fullMenuData = await Promise.all(menuPromises);
+                const fullMenuData = (await Promise.all(menuPromises))
+                    .filter(menu => menu.menu_Routes && menu.menu_Routes.length > 0)
+                    .map(menu => attachSubMenus(menu, false));
 
                 return res.status(200).send({
                     success: true,
