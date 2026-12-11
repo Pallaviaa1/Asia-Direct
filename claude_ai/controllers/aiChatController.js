@@ -1,6 +1,9 @@
 const { processChatMessage } = require('../core/chatOrchestrator');
 const { getGeminiStatus, getClaudeStatus, isClaudeAvailable, chatWithClaude } = require('../core/llmProvider');
 const { getLanePricingStats, getFreightCostComparison } = require('../../services/data/pricingAnalyticsService');
+const { predictLaneTransitAndDelay, recommendQuotePrice } = require('../../services/data/predictiveAnalyticsService');
+const { upsertMarketBenchmark } = require('../../services/external/marketFactorService');
+const { redactCostsForCustomer } = require('../core/tools');
 const { loadUserContext } = require('../../services/permissions/userContext');
 const { clearSessionMemory } = require('../core/conversationStore');
 const {
@@ -109,6 +112,8 @@ const getStatus = async (req, res) => {
         tools: [
             'compareLanePricing',
             'compareFreightCostVsQuote',
+            'predictLaneTransit',
+            'recommendQuotePrice',
             'getFreightFullDetails',
             'findSupplier',
             'getSupplierDetails',
@@ -234,6 +239,11 @@ const getContext = async (req, res) => {
         } else {
             // Admin / staff — look up other people's data, not "my invoices"
             topics = [
+                { id: 'sea_pricing', title: 'Sea Lane Pricing', desc: 'Compare DB sea quotes vs live FX', needsInput: false, message: 'Compare our China to South Africa sea freight pricing with current USD/ZAR rates for 10 CBM' },
+                { id: 'air_pricing', title: 'Air Lane Pricing', desc: 'Compare DB air quotes vs live FX', needsInput: false, message: 'Compare our China to South Africa air freight pricing for 150 kg in ZAR' },
+                { id: 'freight_margin', title: 'Freight Quote vs Cost', desc: 'Check margin & benchmark', needsInput: true, prompt: 'Type freight number (e.g. F-20261106005) for quote vs cost' },
+                { id: 'transit_predict', title: 'Transit & Delay Predict', desc: 'Predict lane transit & warehouse dwell', needsInput: false, message: 'Predict transit time and delay risk for China to South Africa sea freight' },
+                { id: 'quote_recommend', title: 'Quote Price Advisor', desc: 'Size-tier recommended quote', needsInput: false, message: 'Recommend a quote price for 10 CBM China to South Africa sea freight in ZAR' },
                 ...common.slice(0, 2),
                 { id: 'orders_client', title: 'Client orders', desc: 'Look up by client name or ID', needsInput: true, prompt: 'Type a client name (e.g. John) or Client ID' },
                 { id: 'warehouse_client', title: 'Client warehouse', desc: 'Warehouse orders by client', needsInput: true, prompt: 'Type a client name (e.g. John)' },
@@ -286,7 +296,8 @@ const pricingCompare = async (req, res) => {
             });
         }
 
-        const comparison = freight_number
+        const ctx = user_id ? await loadUserContext(Number(user_id)) : null;
+        const rawComparison = freight_number
             ? await getFreightCostComparison({ freightNumber: freight_number, targetCurrency: target_currency })
             : await getLanePricingStats({
                   origin,
@@ -296,12 +307,12 @@ const pricingCompare = async (req, res) => {
                   cbm,
                   targetCurrency: target_currency,
               });
+        const comparison = !ctx || ctx.isCustomer ? redactCostsForCustomer(rawComparison, { isCustomer: true }) : rawComparison;
 
         let aiSummary = null;
         let provider = 'analytics-only';
         if (with_ai_summary && isClaudeAvailable()) {
             try {
-                const ctx = await loadUserContext(Number(user_id) || 1);
                 const prompt =
                     `Analyze this pricing & cost comparison JSON and give a concise summary (DB vs external FX/market benchmark, margin risk, and recommended pricing note):\n` +
                     JSON.stringify(comparison);
@@ -329,4 +340,115 @@ const pricingCompare = async (req, res) => {
     }
 };
 
-module.exports = { sendMessage, getStatus, getContext, getHistory, newSession, pricingCompare };
+const predict = async (req, res) => {
+    try {
+        const {
+            origin,
+            destination,
+            freight_mode = 'Sea',
+            weight_kg,
+            cbm,
+            target_currency = 'ZAR',
+        } = req.body || {};
+
+        const [transit, quoteRecommendation] = await Promise.all([
+            predictLaneTransitAndDelay({ origin, destination, freightMode: freight_mode }),
+            recommendQuotePrice({
+                origin,
+                destination,
+                freightMode: freight_mode,
+                weightKg: weight_kg,
+                cbm,
+                targetCurrency: target_currency,
+            }),
+        ]);
+
+        return res.status(200).send({
+            success: true,
+            data: { transit, quote_recommendation: quoteRecommendation },
+        });
+    } catch (error) {
+        return res.status(500).send({ success: false, message: error.message });
+    }
+};
+
+const saveBenchmark = async (req, res) => {
+    try {
+        const { user_id, origin, destination, freight_mode, rate_unit, min_rate_usd, mid_rate_usd, max_rate_usd, fuel_surcharge_pct, extra_buffer_pct, notes } = req.body || {};
+        const ctx = user_id ? await loadUserContext(Number(user_id)) : null;
+        if (!ctx || ctx.isCustomer) {
+            return res.status(403).send({ success: false, message: 'Only Admin or Staff can update market benchmarks.' });
+        }
+        if (min_rate_usd == null || mid_rate_usd == null || max_rate_usd == null) {
+            return res.status(400).send({ success: false, message: 'min_rate_usd, mid_rate_usd, and max_rate_usd are required.' });
+        }
+        const saved = await upsertMarketBenchmark({
+            origin,
+            destination,
+            freightMode: freight_mode || 'Sea',
+            rateUnit: rate_unit || null,
+            minRateUsd: min_rate_usd,
+            midRateUsd: mid_rate_usd,
+            maxRateUsd: max_rate_usd,
+            fuelSurchargePct: fuel_surcharge_pct ?? 12,
+            extraBufferPct: extra_buffer_pct ?? 8,
+            notes: notes || null,
+        });
+        return res.status(200).send({ success: true, data: saved });
+    } catch (error) {
+        return res.status(500).send({ success: false, message: error.message });
+    }
+};
+
+const sendMessageStream = async (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    const sendEvent = (event, payload) => {
+        if (res.writableEnded) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+        const { message, user_id, session_id } = req.body || {};
+        let streamedAnyToken = false;
+
+        const result = await processChatMessage({
+            message,
+            userId: user_id,
+            sessionId: session_id,
+            streamHooks: {
+                onStatus: (text) => sendEvent('status', { text }),
+                onToken: (text) => {
+                    streamedAnyToken = true;
+                    sendEvent('token', { text });
+                },
+            },
+        });
+
+        if (!result.success) {
+            sendEvent('error', { message: result.message || 'Request failed' });
+            return res.end();
+        }
+
+        // If fallback (rules/Gemini) answered without streaming tokens, emit reply smoothly
+        if (!streamedAnyToken && result.reply) {
+            const chunks = result.reply.match(/\S+\s*/g) || [result.reply];
+            for (const c of chunks) {
+                sendEvent('token', { text: c });
+            }
+        }
+
+        sendEvent('done', result);
+        return res.end();
+    } catch (error) {
+        console.error('Claude AI stream error:', error);
+        sendEvent('error', { message: error.message });
+        return res.end();
+    }
+};
+
+module.exports = { sendMessage, sendMessageStream, getStatus, getContext, getHistory, newSession, pricingCompare, predict, saveBenchmark };

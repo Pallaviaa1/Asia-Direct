@@ -1,5 +1,26 @@
 const { getFreightFullDetails } = require('../../services/data/freightAggregator');
 const { getLanePricingStats, getFreightCostComparison } = require('../../services/data/pricingAnalyticsService');
+const { predictLaneTransitAndDelay, recommendQuotePrice } = require('../../services/data/predictiveAnalyticsService');
+
+function redactCostsForCustomer(payload, ctx) {
+    if (!ctx || !ctx.isCustomer || !payload || typeof payload !== 'object') return payload;
+    const copy = JSON.parse(JSON.stringify(payload));
+    const stripKeys = (obj) => {
+        if (!obj || typeof obj !== 'object') return;
+        delete obj.cost_in_target;
+        delete obj.supplier_or_cost_raw;
+        delete obj.cost_currency;
+        delete obj.estimated_margin;
+        delete obj.estimated_margin_pct;
+        delete obj.supplier_quote_amount;
+        for (const v of Object.values(obj)) {
+            if (Array.isArray(v)) v.forEach(stripKeys);
+            else if (v && typeof v === 'object') stripKeys(v);
+        }
+    };
+    stripKeys(copy);
+    return copy;
+}
 const { listFreightsByClientId, countFreights } = require('../../services/data/freightService');
 const { findClientsByName, getClientById, getClientByCustomerId, pickBestClientMatch, countClients, attachRelatedFreights } = require('../../services/data/clientService');
 const { findSuppliersByName, getSupplierById, getSupplierByEmail, countSuppliers } = require('../../services/data/supplierService');
@@ -261,6 +282,35 @@ const {
 } = require('./messageParser');
 
 const TOOL_DEFINITIONS = [
+    {
+        name: 'predictLaneTransit',
+        description:
+            'Predict expected transit days and warehouse delay risk for a shipping lane (origin -> destination, Sea/Air/Road) using historical DB order & warehouse dwell data.',
+        parameters: {
+            type: 'object',
+            properties: {
+                origin: { type: 'string', description: 'Origin country (e.g. China)' },
+                destination: { type: 'string', description: 'Destination country (e.g. South Africa)' },
+                freight_mode: { type: 'string', description: 'Sea, Air, or Road' },
+            },
+        },
+    },
+    {
+        name: 'recommendQuotePrice',
+        description:
+            'Recommend a size-tier adjusted quote price for a new shipment (origin -> destination, mode, weight_kg or cbm) based on historical DB tiers and live FX.',
+        parameters: {
+            type: 'object',
+            properties: {
+                origin: { type: 'string', description: 'Origin country' },
+                destination: { type: 'string', description: 'Destination country' },
+                freight_mode: { type: 'string', description: 'Sea, Air, or Road' },
+                weight_kg: { type: 'number', description: 'Weight in kg' },
+                cbm: { type: 'number', description: 'Volume in CBM' },
+                target_currency: { type: 'string', description: 'Target currency, default ZAR' },
+            },
+        },
+    },
     {
         name: 'compareLanePricing',
         description:
@@ -3732,7 +3782,7 @@ async function executeTool(toolName, args = {}, ctx, sessionId) {
         }
 
         case 'compareLanePricing': {
-            const stats = await getLanePricingStats({
+            const rawStats = await getLanePricingStats({
                 origin: args.origin || null,
                 destination: args.destination || null,
                 freightMode: args.freight_mode || null,
@@ -3740,24 +3790,57 @@ async function executeTool(toolName, args = {}, ctx, sessionId) {
                 cbm: args.cbm ?? null,
                 targetCurrency: args.target_currency || 'ZAR',
             });
+            const stats = redactCostsForCustomer(rawStats, ctx);
             return {
-                reply: `Found ${stats.sample_count} historical records. DB avg: ${stats.db_stats.avg_total ?? 'N/A'} ${stats.db_stats.currency}. External benchmark: ${stats.external_factors.external_projected_price ?? 'N/A'} ${stats.db_stats.currency} (FX: ${stats.external_factors.fx_source}).`,
+                reply: `Found ${stats.sample_count} historical records. DB median: ${stats.db_stats.median_per_cbm ?? stats.db_stats.median_per_kg ?? 'N/A'} (${stats.db_stats.currency}), projected: ${stats.db_stats.db_projected_price ?? 'N/A'} ${stats.db_stats.currency}. External benchmark: ${stats.external_factors.external_projected_price ?? 'N/A'} ${stats.db_stats.currency} (FX: ${stats.external_factors.fx_source}).`,
                 data: stats,
             };
         }
 
         case 'compareFreightCostVsQuote': {
-            const cmp = await getFreightCostComparison({
+            const rawCmp = await getFreightCostComparison({
                 freightNumber: args.freightNumber,
                 targetCurrency: args.target_currency || 'ZAR',
             });
-            if (!cmp.found) {
-                return { reply: `Freight ${args.freightNumber} was not found.`, data: { pricing_comparison: cmp } };
+            if (!rawCmp.found) {
+                return { reply: `Freight ${args.freightNumber} was not found.`, data: { pricing_comparison: rawCmp } };
             }
+            const cmp = redactCostsForCustomer(rawCmp, ctx);
             const q = cmp.quote_vs_cost;
+            const marginText = ctx?.isCustomer
+                ? 'Internal cost & margin hidden for customer accounts.'
+                : `vs Cost ${q.cost_in_target ?? 'N/A'} ${q.target_currency} (Margin: ${q.estimated_margin ?? 'N/A'} ${q.target_currency} / ${q.estimated_margin_pct ?? 'N/A'}%)`;
             return {
-                reply: `Freight ${cmp.freight.freight_number}: Quoted ${q.quoted_in_target ?? 'N/A'} ${q.target_currency} vs Cost ${q.cost_in_target ?? 'N/A'} ${q.target_currency} (Margin: ${q.estimated_margin ?? 'N/A'} ${q.target_currency} / ${q.estimated_margin_pct ?? 'N/A'}%).`,
+                reply: `Freight ${cmp.freight.freight_number}: Quoted ${q.quoted_in_target ?? 'N/A'} ${q.target_currency} ${marginText}.`,
                 data: { pricing_comparison: cmp },
+            };
+        }
+
+        case 'predictLaneTransit': {
+            const pred = await predictLaneTransitAndDelay({
+                origin: args.origin || null,
+                destination: args.destination || null,
+                freightMode: args.freight_mode || null,
+            });
+            const p = pred.prediction;
+            return {
+                reply: `Transit prediction (${pred.sample_orders} orders): expected ${p.expected_transit_days ?? 'N/A'} days (range ${p.min_transit_days ?? 'N/A'}–${p.max_transit_days ?? 'N/A'}), warehouse dwell avg ${p.avg_warehouse_dwell_days ?? 'N/A'} days, delay risk: ${p.delay_risk_level}.`,
+                data: { transit_prediction: pred },
+            };
+        }
+
+        case 'recommendQuotePrice': {
+            const rec = await recommendQuotePrice({
+                origin: args.origin || null,
+                destination: args.destination || null,
+                freightMode: args.freight_mode || 'Sea',
+                weightKg: args.weight_kg ?? null,
+                cbm: args.cbm ?? null,
+                targetCurrency: args.target_currency || 'ZAR',
+            });
+            return {
+                reply: `Recommended all-in quote (${rec.size_tier}, ${rec.tier_sample_count} tier samples): ${rec.recommended_all_in_quote ?? 'N/A'} ${rec.overall_lane_stats.currency} (${rec.recommended_unit_rate ?? 'N/A'} ${rec.unit_label}). External freight-only benchmark: ${rec.external_freight_only_benchmark ?? 'N/A'} ${rec.overall_lane_stats.currency}.`,
+                data: { quote_recommendation: rec },
             };
         }
 
@@ -4861,4 +4944,5 @@ module.exports = {
     executeTool,
     ruleBasedRoute,
     isDefaultHelpReply,
+    redactCostsForCustomer,
 };

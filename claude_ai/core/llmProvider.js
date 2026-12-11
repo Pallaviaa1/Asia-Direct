@@ -1357,65 +1357,149 @@ function getClaudeStatus() {
     };
 }
 
-function toClaudeTools(message = '') {
-    const text = String(message || '').toLowerCase();
-    const core = new Set([
-        'compareLanePricing',
-        'compareFreightCostVsQuote',
-        'getFreightFullDetails',
-        'findClientsByName',
-        'getClientDetails',
-        'countClients',
-    ]);
+function buildClaudeSystemInstruction(ctx) {
+    const role = ctx.isAdmin || ctx.hasFullAccess
+        ? 'admin'
+        : ctx.isStaff
+            ? 'staff'
+            : ctx.isCustomer
+                ? 'customer'
+                : 'user';
 
-    const keywordMatches = (name) => {
-        const n = name.toLowerCase();
-        if (/freight|f-|route|waybill/.test(text) && /freight|order/.test(n)) return true;
-        if (/order|or0/.test(text) && /order|warehouse/.test(n)) return true;
-        if (/invoice|adinv|supinv|sage|adzwinv/.test(text) && /invoice/.test(n)) return true;
-        if (/warehouse/.test(text) && /warehouse/.test(n)) return true;
-        if (/batch|adawb/.test(text) && /batch/.test(n)) return true;
-        if (/shipment|999-|dl/.test(text) && /shipment/.test(n)) return true;
-        if (/clear|c-202/.test(text) && /clear/.test(n)) return true;
-        if (/quote|adqo/.test(text) && /quote/.test(n)) return true;
-        if (/cashbook|bank/.test(text) && /cashbook/.test(n)) return true;
-        if (/dispute|query|d-/.test(text) && /dispute/.test(n)) return true;
-        if (/supplier/.test(text) && /supplier/.test(n)) return true;
-        if (/staff|leave/.test(text) && /staff|leave/.test(n)) return true;
-        if (/task/.test(text) && /task/.test(n)) return true;
-        if (/kpi/.test(text) && /kpi/.test(n)) return true;
-        if (/price|pricing|cost|quote|rate|compare|margin|estimate|fx|currency/.test(text) && /pricing|quote|invoice|freight|order/.test(n)) return true;
-        return false;
-    };
-
-    const prioritized = [
-        ...TOOL_DEFINITIONS.filter((t) => core.has(t.name)),
-        ...TOOL_DEFINITIONS.filter((t) => !core.has(t.name) && keywordMatches(t.name)),
-        ...TOOL_DEFINITIONS.filter((t) => !core.has(t.name) && !keywordMatches(t.name)),
-    ].slice(0, 40);
-
-    return prioritized.map((t) => ({
-        name: t.name,
-        description: t.description,
-        input_schema: t.parameters || { type: 'object', properties: {} },
-    }));
+    return `You are Workspace AI for Asia Direct (shipping/logistics). Use tools for all live DB data; never invent numbers, freights, orders, invoices, or rates.
+Role: ${role} (user_id: ${ctx.userId}). Respect role permissions.
+Rules:
+- Be concise and data-first (short summary + clean markdown table when comparing numbers).
+- For pricing, cost comparison, margin, transit prediction, or quote recommendation, call the matching pricing/predict tool first and compare DB figures against live FX & market benchmarks.
+- For greetings/help, reply in 1-2 short sentences.`;
 }
 
-async function chatWithClaude(message, history, ctx, sessionId) {
-    const client = getClaudeClient();
-    if (!client) return null;
+function toClaudeTools(message = '') {
+    const text = String(message || '').toLowerCase();
+    const matched = new Set();
 
-    const model = process.env.CLAUDE_MODEL || 'claude-sonnet-4-20250514';
-    const systemPrompt =
-        `${buildSystemInstruction(ctx)}\n` +
-        'For pricing, cost comparison, margin, or external rate questions, ALWAYS call compareLanePricing or compareFreightCostVsQuote first and compare DB historical figures against the returned live FX and external market benchmarks. Never invent prices or rates.';
+    if (/price|pricing|cost|rate|compare|margin|estimate|fx|currency|exchange|benchmark|predict|transit|delay|recommend/.test(text)) {
+        ['compareLanePricing', 'compareFreightCostVsQuote', 'predictLaneTransit', 'recommendQuotePrice'].forEach((t) => matched.add(t));
+    }
+    if (/freight|f-\d|route|waybill|shipper|consignee|cargo/.test(text)) {
+        ['getFreightFullDetails', 'countFreights', 'getFreightsByClient', 'getOrdersByFreight'].forEach((t) => matched.add(t));
+    }
+    if (/order|or0/.test(text)) {
+        ['getOrderDetails', 'countOrders', 'getOrdersByClient', 'getOrdersByFreight', 'getWarehouseOrders'].forEach((t) => matched.add(t));
+    }
+    if (/invoice|adinv|supinv|sage|adzwinv/.test(text)) {
+        ['getFreightInvoiceDetails', 'searchFreightInvoices', 'countFreightInvoices', 'getSupplierInvoiceDetails', 'searchSupplierInvoices', 'getSageInvoiceDetails', 'searchSageInvoices', 'getInvoicesByClient', 'getMyInvoices'].forEach((t) => matched.add(t));
+    }
+    if (/quote|adqo/.test(text)) {
+        ['getQuoteDetails', 'searchQuotes', 'countQuotes', 'recommendQuotePrice'].forEach((t) => matched.add(t));
+    }
+    if (/warehouse/.test(text)) {
+        ['getWarehouseOrderDetails', 'getWarehouseOrders', 'countWarehouseOrders'].forEach((t) => matched.add(t));
+    }
+    if (/batch|adawb/.test(text)) {
+        ['getBatchDetails', 'listBatches', 'countBatches'].forEach((t) => matched.add(t));
+    }
+    if (/shipment|999-|dl\d/.test(text)) {
+        ['getShipmentDetails', 'getShipments', 'countShipments'].forEach((t) => matched.add(t));
+    }
+    if (/clear|c-202/.test(text)) {
+        ['getClearanceDetails', 'getClearances', 'countClearances', 'getClearanceOrders'].forEach((t) => matched.add(t));
+    }
+    if (/dispute|query|d-/.test(text)) {
+        ['getDisputeDetails', 'searchDisputes', 'countDisputes'].forEach((t) => matched.add(t));
+    }
+    if (/cashbook|bank/.test(text)) {
+        ['getCashbookDetails', 'searchCashbook', 'countCashbook'].forEach((t) => matched.add(t));
+    }
+    if (/client|customer/.test(text)) {
+        ['findClientsByName', 'getClientDetails', 'countClients'].forEach((t) => matched.add(t));
+    }
+    if (/supplier/.test(text)) {
+        ['findSupplier', 'getSupplierDetails', 'countSuppliers'].forEach((t) => matched.add(t));
+    }
+    if (/staff|leave/.test(text)) {
+        ['getStaffDetails', 'searchStaff', 'countStaff', 'getLeaveDetails', 'searchLeaves'].forEach((t) => matched.add(t));
+    }
+    if (/task/.test(text)) {
+        ['getTaskDetails', 'searchTasks', 'countTasks'].forEach((t) => matched.add(t));
+    }
+    if (/kpi/.test(text)) {
+        ['searchClientKpi', 'getClientKpiDetails', 'countClientKpi'].forEach((t) => matched.add(t));
+    }
 
+    let selected;
+    if (matched.size > 0) {
+        selected = TOOL_DEFINITIONS.filter((t) => matched.has(t.name));
+    } else {
+        const fallbackCore = new Set([
+            'compareLanePricing',
+            'compareFreightCostVsQuote',
+            'predictLaneTransit',
+            'recommendQuotePrice',
+            'getFreightFullDetails',
+            'getOrderDetails',
+            'findClientsByName',
+            'getClientDetails',
+            'countFreights',
+            'countOrders',
+        ]);
+        selected = TOOL_DEFINITIONS.filter((t) => fallbackCore.has(t.name));
+    }
+
+    return selected.map((t, idx) => {
+        const def = {
+            name: t.name,
+            description: t.description,
+            input_schema: t.parameters || { type: 'object', properties: {} },
+        };
+        if (idx === selected.length - 1) {
+            def.cache_control = { type: 'ephemeral' };
+        }
+        return def;
+    });
+}
+
+function compactToolResultForClaude(data) {
+    if (!data || typeof data !== 'object') return data;
+    const stripEmpty = (val, depth = 0) => {
+        if (val == null || val === '') return undefined;
+        if (Array.isArray(val)) {
+            return val.slice(0, 6).map((item) => stripEmpty(item, depth + 1)).filter((x) => x !== undefined);
+        }
+        if (typeof val === 'object') {
+            if (depth > 4) return undefined;
+            const out = {};
+            for (const [k, v] of Object.entries(val)) {
+                const cleaned = stripEmpty(v, depth + 1);
+                if (cleaned !== undefined) out[k] = cleaned;
+            }
+            return Object.keys(out).length ? out : undefined;
+        }
+        return val;
+    };
+    return stripEmpty(data) || data;
+}
+
+async function chatWithClaude(message, history, ctx, sessionId, streamHooks = null) {
+    const client = getClient();
+    const anthropic = getClaudeClient();
+    void client;
+    if (!anthropic) return null;
+
+    const model = process.env.CLAUDE_MODEL || 'claude-opus-5-5';
+    const systemPrompt = buildClaudeSystemInstruction(ctx);
+
+    // Keep only the last 6 history messages and trim long assistant replies to save tokens
+    const recentHistory = (history || []).slice(-6);
     const messages = [];
-    for (const h of history || []) {
+    for (const h of recentHistory) {
         if (!h || !h.content) continue;
         const role = h.role === 'assistant' ? 'assistant' : 'user';
         if (messages.length && messages[messages.length - 1].role === role) continue;
-        messages.push({ role, content: String(h.content) });
+        const content = role === 'assistant' && h.content.length > 500
+            ? `${h.content.slice(0, 500)}…`
+            : String(h.content);
+        messages.push({ role, content });
     }
     if (!messages.length || messages[messages.length - 1].role !== 'user') {
         messages.push({ role: 'user', content: String(message) });
@@ -1426,13 +1510,24 @@ async function chatWithClaude(message, history, ctx, sessionId) {
     let lastToolReply = null;
 
     for (let round = 0; round < 6; round++) {
-        const resp = await client.messages.create({
+        const reqParams = {
             model,
             max_tokens: 2048,
-            system: systemPrompt,
+            system: [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }],
             tools,
             messages,
-        });
+        };
+
+        let resp;
+        if (streamHooks && typeof streamHooks.onToken === 'function') {
+            const stream = anthropic.messages.stream(reqParams);
+            stream.on('text', (delta) => {
+                if (delta) streamHooks.onToken(delta);
+            });
+            resp = await stream.finalMessage();
+        } else {
+            resp = await anthropic.messages.create(reqParams);
+        }
 
         const toolUses = (resp.content || []).filter((b) => b.type === 'tool_use');
         if (resp.stop_reason !== 'tool_use' || toolUses.length === 0) {
@@ -1450,16 +1545,25 @@ async function chatWithClaude(message, history, ctx, sessionId) {
             };
         }
 
+        if (streamHooks?.onStatus) {
+            streamHooks.onStatus('Reading database & live rates…');
+        }
+
         messages.push({ role: 'assistant', content: resp.content });
         const toolResults = [];
         for (const tu of toolUses) {
             const out = await executeTool(tu.name, tu.input || {}, ctx, sessionId);
-            if (out?.data) lastToolData = out.data;
+            if (out?.data && typeof out.data === 'object') {
+                lastToolData = Array.isArray(out.data)
+                    ? out.data
+                    : { ...(lastToolData && !Array.isArray(lastToolData) ? lastToolData : {}), ...out.data };
+            }
             if (out?.reply) lastToolReply = out.reply;
+            const compacted = out?.data ? compactToolResultForClaude(out.data) : { reply: out?.reply || 'Done' };
             toolResults.push({
                 type: 'tool_result',
                 tool_use_id: tu.id,
-                content: JSON.stringify(out?.data ?? { reply: out?.reply || 'Done' }),
+                content: JSON.stringify(compacted),
             });
         }
         messages.push({ role: 'user', content: toolResults });

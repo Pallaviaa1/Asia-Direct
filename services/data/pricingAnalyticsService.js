@@ -3,7 +3,7 @@
  * Reads tbl_freight, countries, shipping_estimate, and freight_quote_estimate.
  */
 const { query } = require('../../helpers/dbQuery');
-const { getLiveFxRates, convertCurrency, getExternalModeBenchmarks } = require('../external/marketFactorService');
+const { getLiveFxRates, convertCurrency, getExternalModeBenchmarksAsync } = require('../external/marketFactorService');
 
 function toNum(v) {
     const n = parseFloat(v);
@@ -162,7 +162,11 @@ async function getLanePricingStats({
     const avgPerCbm = avg(perCbmRates);
     const medianPerCbm = median(perCbmRates);
     const freightOnlyMedianPerCbm = median(freightOnlyPerCbmRates);
-    const ext = getExternalModeBenchmarks(freightMode || rows[0]?.freight_mode || 'Sea');
+    const ext = await getExternalModeBenchmarksAsync({
+        origin,
+        destination,
+        freightMode: freightMode || rows[0]?.freight_mode || 'Sea',
+    });
 
     // Compute suggested external benchmark in targetCurrency if weightKg or cbm is provided
     let externalEstimateTarget = null;
@@ -261,6 +265,18 @@ async function getFreightCostComparison({ freightNumber, targetCurrency = 'ZAR' 
 
     const quoteInTarget = convertCurrency(quoteAmount, quoteCur, targetCur, fxData);
     const costInTarget = convertCurrency(supplierCost, costCur, targetCur, fxData);
+    const freightOnlyInTarget =
+        est && toNum(est.freight_amount) > 0
+            ? convertCurrency(toNum(est.freight_amount), est.freight_currency || quoteCur, targetCur, fxData)
+            : null;
+    const originChargesInTarget =
+        est && toNum(est.origin_amount) > 0
+            ? convertCurrency(toNum(est.origin_amount), est.des_currency || quoteCur, targetCur, fxData)
+            : null;
+    const destinationChargesInTarget =
+        est && toNum(est.des_amount) > 0
+            ? convertCurrency(toNum(est.des_amount), est.des_currency || quoteCur, targetCur, fxData)
+            : null;
     const marginAmount = quoteInTarget != null && costInTarget != null ? round2(quoteInTarget - costInTarget) : null;
     const marginPct = quoteInTarget > 0 && marginAmount != null ? round2((marginAmount / quoteInTarget) * 100) : null;
 
@@ -291,6 +307,9 @@ async function getFreightCostComparison({ freightNumber, targetCurrency = 'ZAR' 
             quoted_amount_raw: quoteAmount || null,
             quoted_currency: quoteCur,
             quoted_in_target: quoteInTarget,
+            freight_only_in_target: freightOnlyInTarget,
+            origin_charges_in_target: originChargesInTarget,
+            destination_charges_in_target: destinationChargesInTarget,
             supplier_or_cost_raw: supplierCost || null,
             cost_currency: costCur,
             cost_in_target: costInTarget,

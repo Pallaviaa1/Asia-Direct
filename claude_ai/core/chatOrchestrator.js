@@ -141,7 +141,7 @@ function buildSuccess(result, ctx, sid) {
  * Prefer Gemini AI first. Fall back to rule-based routing when needed.
  * Persists chat history so refresh restores the conversation (chatbot-style).
  */
-async function processChatMessage({ message, userId, sessionId }) {
+async function processChatMessage({ message, userId, sessionId, streamHooks = null }) {
     if (!message || !message.trim()) {
         return { success: false, message: 'Message is required.' };
     }
@@ -177,10 +177,10 @@ async function processChatMessage({ message, userId, sessionId }) {
             await persistTurn({ userId, sessionId: sid, userText: trimmedMessage, result });
             return buildSuccess(result, ctx, sid);
         }
-    } else if (isClaudeAvailable() && (!preferRules || isPricingQuery)) {
+    } else if (isClaudeAvailable()) {
         triedAi = true;
         try {
-            const claudeResult = await chatWithClaude(trimmedMessage, getHistory(sid), ctx, sid);
+            const claudeResult = await chatWithClaude(trimmedMessage, getHistory(sid), ctx, sid, streamHooks);
             if (claudeResult && !isWeakAiResult(claudeResult)) {
                 result = claudeResult;
                 result.provider = claudeResult.provider || 'claude';

@@ -1,10 +1,12 @@
 /**
- * External market factors service: live FX exchange rates + configurable
+ * External market factors service: live FX exchange rates + DB-backed & default
  * carrier/fuel/market benchmark factors for pricing & cost comparison.
  */
+const { query } = require('../../helpers/dbQuery');
 
 const FX_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
 const fxCache = new Map();
+let benchmarkTableEnsured = false;
 
 // Fallback static rates (relative to USD) used only when live FX API is unreachable
 const FALLBACK_USD_RATES = {
@@ -127,8 +129,105 @@ function getExternalModeBenchmarks(freightMode = 'Sea') {
     return { mode: 'Sea', ...DEFAULT_MARKET_BENCHMARKS.sea };
 }
 
+async function ensureBenchmarkTable() {
+    if (benchmarkTableEnsured) return;
+    try {
+        await query(`
+            CREATE TABLE IF NOT EXISTS ai_market_benchmarks (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                origin VARCHAR(100) NULL,
+                destination VARCHAR(100) NULL,
+                freight_mode VARCHAR(30) NOT NULL,
+                rate_unit ENUM('per_cbm', 'per_kg') NOT NULL DEFAULT 'per_cbm',
+                min_rate_usd DECIMAL(10, 2) NOT NULL,
+                mid_rate_usd DECIMAL(10, 2) NOT NULL,
+                max_rate_usd DECIMAL(10, 2) NOT NULL,
+                fuel_surcharge_pct DECIMAL(5, 2) NOT NULL DEFAULT 12.00,
+                extra_buffer_pct DECIMAL(5, 2) NOT NULL DEFAULT 8.00,
+                notes VARCHAR(255) NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+            )
+        `);
+        benchmarkTableEnsured = true;
+    } catch (_) {
+        // Non-blocking fallback to defaults
+    }
+}
+
+async function getExternalModeBenchmarksAsync({ origin = null, destination = null, freightMode = 'Sea' } = {}) {
+    const base = getExternalModeBenchmarks(freightMode);
+    try {
+        await ensureBenchmarkTable();
+        const mode = base.mode;
+        const rows = await query(
+            `SELECT * FROM ai_market_benchmarks
+             WHERE LOWER(freight_mode) = LOWER(?)
+               AND (origin IS NULL OR ? IS NULL OR LOWER(?) LIKE CONCAT('%', LOWER(origin), '%'))
+               AND (destination IS NULL OR ? IS NULL OR LOWER(?) LIKE CONCAT('%', LOWER(destination), '%'))
+             ORDER BY (origin IS NOT NULL) DESC, (destination IS NOT NULL) DESC, id DESC
+             LIMIT 1`,
+            [mode, origin, origin || '', destination, destination || '']
+        );
+        if (!rows.length) return { ...base, source: 'default_benchmark' };
+
+        const r = rows[0];
+        const range = {
+            min: Number(r.min_rate_usd),
+            mid: Number(r.mid_rate_usd),
+            max: Number(r.max_rate_usd),
+        };
+        if (r.rate_unit === 'per_kg') {
+            return {
+                mode,
+                label: `${mode} Freight (DB benchmark)`,
+                rate_per_kg_usd: range,
+                fuel_surcharge_pct: Number(r.fuel_surcharge_pct),
+                security_handling_pct: Number(r.extra_buffer_pct),
+                source: 'ai_market_benchmarks',
+            };
+        }
+        return {
+            mode,
+            label: `${mode} Freight (DB benchmark)`,
+            rate_per_cbm_usd: range,
+            baf_fuel_surcharge_pct: Number(r.fuel_surcharge_pct),
+            peak_season_buffer_pct: Number(r.extra_buffer_pct),
+            source: 'ai_market_benchmarks',
+        };
+    } catch (_) {
+        return { ...base, source: 'default_benchmark' };
+    }
+}
+
+async function upsertMarketBenchmark({
+    origin = null,
+    destination = null,
+    freightMode = 'Sea',
+    rateUnit = null,
+    minRateUsd,
+    midRateUsd,
+    maxRateUsd,
+    fuelSurchargePct = 12,
+    extraBufferPct = 8,
+    notes = null,
+}) {
+    await ensureBenchmarkTable();
+    const mode = getExternalModeBenchmarks(freightMode).mode;
+    const unit = rateUnit || (mode === 'Air' || mode === 'Road' ? 'per_kg' : 'per_cbm');
+    const res = await query(
+        `INSERT INTO ai_market_benchmarks
+         (origin, destination, freight_mode, rate_unit, min_rate_usd, mid_rate_usd, max_rate_usd, fuel_surcharge_pct, extra_buffer_pct, notes)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [origin || null, destination || null, mode, unit, Number(minRateUsd), Number(midRateUsd), Number(maxRateUsd), Number(fuelSurchargePct), Number(extraBufferPct), notes]
+    );
+    return { id: res.insertId, origin, destination, freight_mode: mode, rate_unit: unit };
+}
+
 module.exports = {
     getLiveFxRates,
+    normalizeCurrencyCode,
     convertCurrency,
     getExternalModeBenchmarks,
+    getExternalModeBenchmarksAsync,
+    upsertMarketBenchmark,
 };
